@@ -1,7 +1,7 @@
 //! A cell's geometry expression as a tree.
 //!
 //! The grammar is checked once, by `cell::geometry_problems` (which also backs
-//! `CellView::well_formed` and the parse diagnostics); the builder here only
+//! `Cell::well_formed` and the parse diagnostics); the builder here only
 //! runs on an expression that passed it, so a geometry that reads as a tree
 //! never has a diagnostic and one that does not always has.
 
@@ -10,6 +10,7 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::cell::{self, SurfaceRef};
+use crate::diagnostic::ReadError;
 use crate::param::sig_tokens;
 use crate::scan::{byte_span, kind_at};
 
@@ -64,36 +65,10 @@ impl fmt::Display for Expr {
     }
 }
 
-/// Why a geometry expression could not be read into an [`Expr`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeometryError {
-    pub message: String,
-    /// Byte range in the cell card's text ([`crate::CellView::text`]) of the
-    /// token(s) at fault: the same span [`crate::CellView::diagnostics`]
-    /// reports.
-    pub span: Range<usize>,
-    /// The source text at `span`, trimmed: `-1.5`, `:`, `#`.
-    pub text: String,
-}
-
-impl fmt::Display for GeometryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for GeometryError {}
-
 /// Read the geometry tokens in `range` into a tree.
-pub(crate) fn build(card: &Card, range: &Range<usize>) -> Result<Expr, GeometryError> {
-    let error = |toks: Range<usize>, message: String| {
-        let span = byte_span(card, toks);
-        GeometryError {
-            text: card.text()[span.clone()].trim().to_owned(),
-            message,
-            span,
-        }
-    };
+pub(crate) fn build(card: &Card, range: &Range<usize>) -> Result<Expr, ReadError> {
+    let error =
+        |toks: Range<usize>, message: String| ReadError::new(message, byte_span(card, toks));
     if let Some((toks, message)) = cell::geometry_problems(card, range).into_iter().next() {
         return Err(error(toks, message));
     }
@@ -199,7 +174,15 @@ mod tests {
     use super::*;
     use crate::Model;
 
-    fn expr(geometry: &str) -> Result<Expr, GeometryError> {
+    /// The source text an error points at.
+    fn at(geometry: &str) -> String {
+        let m = Model::parse(&format!("t\n1 0 {geometry} imp:n=1\n\n1 SO 5\n\n"));
+        let c = m.cells().next().unwrap();
+        let e = c.geometry_expr().unwrap_err();
+        c.text()[e.span].trim().to_owned()
+    }
+
+    fn expr(geometry: &str) -> Result<Expr, ReadError> {
         let m = Model::parse(&format!("t\n1 0 {geometry} imp:n=1\n\n1 SO 5\n\n"));
         let got = m.cells().next().unwrap().geometry_expr();
         // The tree and the diagnostics agree on whether it reads.
@@ -267,7 +250,7 @@ mod tests {
     #[test]
     fn malformed_expressions_point_at_the_token() {
         let err = |g: &str| expr(g).unwrap_err();
-        assert_eq!(err("-1 :").text, ":");
+        assert_eq!(at("-1 :"), ":");
         assert!(err("-1 :").message.contains("nothing after"));
         assert!(err(": -1").message.contains("nothing before"));
         assert!(err("-1 :: 2").message.contains("nothing before"));
@@ -276,8 +259,8 @@ mod tests {
         assert!(err("-1 #()").message.contains("empty"));
         assert!(err("(-1").message.contains("unclosed"));
         assert!(err("-1)").message.contains("unmatched"));
-        assert_eq!(err("-1.0 2").text, "-1.0");
-        assert_eq!(err("-1 #-2").text, "#-2");
+        assert_eq!(at("-1.0 2"), "-1.0");
+        assert_eq!(at("-1 #-2"), "#-2");
         assert!(err("-1 # : 2").message.contains("`#` must be followed"));
         let deep = format!("{}-1{}", "(".repeat(300), ")".repeat(300));
         assert!(err(&deep).message.contains("nested"));

@@ -1,5 +1,5 @@
-//! Analysis and composition (milestone M5): `validate`, `universe_ids`,
-//! `extract_universe` / `extract_level0`, and `merge`.
+//! Analysis and composition: `validate`, `universe_ids`, `extract_universe`,
+//! `extract_cells`, `clear_data_cards` and `merge`.
 //!
 //! Extraction and merge are whole-model operations that produce or absorb cards
 //! rather than edit one in place, so — unlike the edit/renumber paths — they are
@@ -13,8 +13,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 
 use crate::model::{IdIndex, Model};
-use crate::view::{CellView, SurfaceView};
-use crate::{cell, data, surface};
+use crate::view::{Cell, Surface};
+use crate::{cell, data, refs, surface};
 
 /// Below this many cells/surfaces, `validate` scans sequentially. `validate`
 /// runs once on the fully-assembled model rather than nested inside a
@@ -29,14 +29,36 @@ const PARALLEL_MERGE_THRESHOLD: usize = 8;
 
 /// One dangling reference found by [`Model::validate`]. `cell`/`surface` is
 /// `0` when the referencing card itself has no readable id (mirroring
-/// [`crate::CellView::id`]'s own convention for a malformed card).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// [`crate::Cell::id`]'s own convention for a malformed card).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Problem {
-    UndefinedSurface { cell: i64, surface: i64 },
-    UndefinedMaterial { cell: i64, material: i64 },
-    UndefinedCell { cell: i64, referenced: i64 },
-    UndefinedUniverse { cell: i64, universe: i64 },
-    UndefinedTransform { surface: i64, transform: i64 },
+    UndefinedSurface {
+        cell: i64,
+        surface: i64,
+    },
+    UndefinedMaterial {
+        cell: i64,
+        material: i64,
+    },
+    UndefinedCell {
+        cell: i64,
+        referenced: i64,
+    },
+    UndefinedUniverse {
+        cell: i64,
+        universe: i64,
+    },
+    UndefinedTransform {
+        surface: i64,
+        transform: i64,
+    },
+    /// A data card names an undefined `kind` id: `card` is its name as
+    /// written (`sdef`, `FM4`), or `#` for a vertical-format row.
+    UndefinedInDataCard {
+        card: String,
+        kind: IdKind,
+        id: i64,
+    },
 }
 
 impl fmt::Display for Problem {
@@ -63,17 +85,23 @@ impl fmt::Display for Problem {
                     "surface {surface}: references undefined transform {transform}"
                 )
             }
+            Problem::UndefinedInDataCard { card, kind, id } => {
+                write!(f, "data card {card}: references undefined {kind} {id}")
+            }
         }
     }
 }
 
-/// The kind of id family a [`Collision`] occurred in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A family of ids: what [`Model::renumber`] renumbers and a [`Collision`]
+/// is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IdKind {
     Cell,
     Surface,
     Material,
     Transform,
+    Universe,
+    Tally,
 }
 
 impl fmt::Display for IdKind {
@@ -83,6 +111,8 @@ impl fmt::Display for IdKind {
             IdKind::Surface => "surface",
             IdKind::Material => "material",
             IdKind::Transform => "transform",
+            IdKind::Universe => "universe",
+            IdKind::Tally => "tally",
         })
     }
 }
@@ -116,24 +146,56 @@ impl fmt::Display for Collision {
 impl Model {
     // --- analysis -----------------------------------------------------------
 
-    /// Distinct universe ids declared by cells (`u=`), ascending. Level-0 cells
-    /// (no `u=`) are not a numbered universe and do not appear here.
+    /// Distinct universe ids declared by cells (`u=`) or by a `U` data card,
+    /// ascending. Level-0 cells (no `u=`) are not a numbered universe and do
+    /// not appear here.
     pub fn universe_ids(&self) -> Vec<i64> {
-        let mut u: Vec<i64> = self.cells().filter_map(|c| c.universe()).collect();
+        let mut u: Vec<i64> = self
+            .cells()
+            .filter_map(|c| c.universe().ok().flatten())
+            .collect();
+        u.extend(self.data_universes());
         u.sort_unstable();
         u.dedup();
         u
     }
 
     /// Cross-reference the model and report dangling references: a cell pointing
-    /// at a surface / material / cell / universe that is not defined, or a surface
-    /// pointing at an undefined transform. Sorted and de-duplicated for a
-    /// stable, diff-friendly result. An empty list means every reference
-    /// resolves.
+    /// at a surface / material / cell / universe that is not defined, a surface
+    /// pointing at an undefined transform, or a data card naming an undefined
+    /// cell, surface, material, transform, universe or tally (every reference
+    /// [`Model::renumber`] follows). Sorted and de-duplicated for a stable,
+    /// diff-friendly result. An empty list means every reference resolves.
     pub fn validate(&self) -> Vec<Problem> {
-        let universes: FxHashSet<i64> = self.cells().filter_map(|c| c.universe()).collect();
+        // Data-card ids, read once: their definitions (universes on a `U`
+        // card, tallies) join the cell-card ones before anything is checked.
+        let ctx = refs::Context::new(&self.cst);
+        let mut data_refs: Vec<(String, IdKind, i64)> = Vec::new();
+        let mut universes: FxHashSet<i64> = FxHashSet::default();
+        let mut tallies: FxHashSet<i64> = FxHashSet::default();
+        for card in self.data_block() {
+            let found = refs::card_refs(card, &ctx);
+            for r in &found.refs {
+                let Some(id) = refs::ref_id(card, r).filter(|&id| id != 0) else {
+                    continue;
+                };
+                match (r.role, r.kind) {
+                    (refs::Role::Def, IdKind::Universe) => {
+                        universes.insert(id);
+                    }
+                    (refs::Role::Def, IdKind::Tally) => {
+                        tallies.insert(id);
+                    }
+                    (refs::Role::Ref, kind) => {
+                        data_refs.push((refs::card_name(card), kind, id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        universes.extend(self.cells().filter_map(|c| c.universe().ok().flatten()));
 
-        let cells: Vec<CellView> = self.cells().collect();
+        let cells: Vec<Cell> = self.cells().collect();
         let mut out = validate_chunked(&cells, |c| {
             let mut local = Vec::new();
             let id = c.id().unwrap_or(0);
@@ -161,19 +223,23 @@ impl Model {
                     });
                 }
             }
-            if let Some(f) = c.fill() {
-                // universe 0 is the (implicit) root; a fill of it is always valid.
-                if f.universe != 0 && !universes.contains(&f.universe) {
-                    local.push(Problem::UndefinedUniverse {
-                        cell: id,
-                        universe: f.universe,
-                    });
+            if let Ok(Some(f)) = c.fill() {
+                // Universe 0 is the (implicit) root, so a fill of it is always
+                // valid; a lattice entry's sign is a hint, not part of the id.
+                for u in f.universes() {
+                    let u = u.abs();
+                    if u != 0 && !universes.contains(&u) {
+                        local.push(Problem::UndefinedUniverse {
+                            cell: id,
+                            universe: u,
+                        });
+                    }
                 }
             }
             local
         });
 
-        let surfaces: Vec<SurfaceView> = self.surfaces().collect();
+        let surfaces: Vec<Surface> = self.surfaces().collect();
         out.extend(validate_chunked(&surfaces, |s| {
             let mut local = Vec::new();
             if let Some(t) = s.transform() {
@@ -189,38 +255,56 @@ impl Model {
             local
         }));
 
+        out.extend(data_refs.into_iter().filter_map(|(card, kind, id)| {
+            let defined = match kind {
+                IdKind::Cell => self.cell_index.contains_key(&id),
+                IdKind::Surface => self.surface_index.contains_key(&id),
+                IdKind::Material => self.material_index.contains_key(&id),
+                IdKind::Transform => self.transform_index.contains_key(&id),
+                IdKind::Universe => universes.contains(&id),
+                IdKind::Tally => tallies.contains(&id),
+            };
+            (!defined).then_some(Problem::UndefinedInDataCard { card, kind, id })
+        }));
+
         out.sort();
         out.dedup();
         out
     }
 
+    /// The data cards, in file order.
+    fn data_block(&self) -> impl Iterator<Item = &Card> + '_ {
+        self.cst.cards().filter(|c| c.kind() == CardKind::Data)
+    }
+
+    /// Universes a `U` data card (or a vertical-format `U` column) declares.
+    fn data_universes(&self) -> Vec<i64> {
+        let ctx = refs::Context::new(&self.cst);
+        let mut out = Vec::new();
+        for card in self.data_block() {
+            for r in refs::card_refs(card, &ctx).refs {
+                if (r.kind, r.role) == (IdKind::Universe, refs::Role::Def) {
+                    out.extend(refs::ref_id(card, &r).filter(|&id| id != 0));
+                }
+            }
+        }
+        out
+    }
+
     // --- extraction ---------------------------------------------------------
 
-    /// A standalone model containing just universe `u`'s cells and the surfaces,
-    /// materials and transforms they use.
+    /// A standalone model of universe `u`'s cells and the surfaces,
+    /// materials and transforms they use. Universe `0` is level 0: the cells
+    /// with no `U=` (or `U=0`).
     ///
-    /// It does **not** recurse into universes those cells `fill=`, it is the one
-    /// universe's own cards, so a `fill=` to a sub-universe will dangle (which
-    /// [`Model::validate`] reports). Pull sub-universes with further calls, or
-    /// use [`Model::extract_cells`] for a recursive walk.
+    /// It does **not** recurse into universes those cells `FILL`, it is the
+    /// one universe's own cards, so a fill of a sub-universe dangles (which
+    /// [`Model::validate`] reports). Use [`Model::extract_cells`] for a
+    /// recursive walk.
     pub fn extract_universe(&self, u: i64) -> Model {
         let keep: FxHashSet<i64> = self
             .cells()
-            .filter(|c| c.universe() == Some(u))
-            .filter_map(|c| c.id())
-            .collect();
-        self.extract(&keep)
-    }
-
-    /// A standalone model of the level-0 (root) cells — those with no `u=` — and
-    /// the surfaces, materials and transforms they use.
-    ///
-    /// Like [`Model::extract_universe`], this does **not** recurse into filled
-    /// sub-universes; use [`Model::extract_cells`] for that.
-    pub fn extract_level0(&self) -> Model {
-        let keep: FxHashSet<i64> = self
-            .cells()
-            .filter(|c| c.universe().is_none())
+            .filter(|c| c.universe().ok().flatten().unwrap_or(0) == u)
             .filter_map(|c| c.id())
             .collect();
         self.extract(&keep)
@@ -236,7 +320,7 @@ impl Model {
         // rather than a rescan of every cell.
         let mut by_universe: FxHashMap<i64, Vec<i64>> = FxHashMap::default();
         for c in self.cells() {
-            if let (Some(u), Some(id)) = (c.universe(), c.id()) {
+            if let (Ok(Some(u)), Some(id)) = (c.universe(), c.id()) {
                 by_universe.entry(u).or_default().push(id);
             }
         }
@@ -249,9 +333,11 @@ impl Model {
             }
             let Some(c) = self.cell(id) else { continue };
             stack.extend(c.cell_refs());
-            if let Some(f) = c.fill() {
-                if let Some(children) = by_universe.get(&f.universe) {
-                    stack.extend(children.iter().copied());
+            if let Ok(Some(f)) = c.fill() {
+                for u in f.universes() {
+                    if let Some(children) = by_universe.get(&u.abs()) {
+                        stack.extend(children.iter().copied());
+                    }
                 }
             }
         }
@@ -259,78 +345,12 @@ impl Model {
         self.extract(&keep)
     }
 
-    /// A copy of this model with its title, cells and surfaces kept and its data
-    /// block dropped — e.g. before folding in a component's own materials/
-    /// transforms that should not leak into a merge. A standalone `Comment`
-    /// card sitting in the cell or surface block (e.g. component provenance
-    /// notes) is kept too, in place; only comments that fall in the dropped
-    /// data block are lost.
-    ///
-    /// Built by cloning the kept `Card`s directly, not by re-emitting to text
-    /// and reparsing: a clone reuses each card's tokens as-is, so this pays no
-    /// relex, only the (much cheaper) index scan every fresh `Model` needs. A
-    /// caller that does this once per component of a multi-hundred-file project
-    /// — its actual motivating use — used to pay a full lex of every kept
-    /// card's text a second time; see `docs/05-parallelism-overhead.md`.
-    pub fn clear_data_cards(&self) -> Model {
-        let eol = self.cst.eol();
-        let all: Vec<&Card> = self.cst.cards().collect();
-
-        let mut cards: Vec<Card> = Vec::new();
-        match all.iter().find(|c| c.kind() == CardKind::Title) {
-            Some(title) => cards.push((*title).clone()),
-            None => cards.push(Cst::new_card(
-                CardKind::Title,
-                format!("cleared{}", eol.as_str()),
-            )),
-        }
-
-        // The cell and surface blocks are each a blank-line-free run bounded
-        // by a Blank card, so everything up to the first Blank is the cell
-        // block and everything between the first and second Blank is the
-        // surface block — a standalone Comment card included, wherever it
-        // falls in that run.
-        let mut blanks = all
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.kind() == CardKind::Blank)
-            .map(|(i, _)| i);
-        let first_blank = blanks.next();
-        let second_blank = blanks.next();
-
-        let cell_end = first_blank.unwrap_or(all.len());
-        cards.extend(
-            all[..cell_end]
-                .iter()
-                .filter(|c| matches!(c.kind(), CardKind::Cell | CardKind::Comment))
-                .map(|c| (*c).clone()),
-        );
-        cards.push(Cst::new_card(CardKind::Blank, eol.as_str().to_owned())); // delimiter: cells | surfaces
-
-        if let Some(fb) = first_blank {
-            let surf_end = second_blank.unwrap_or(all.len());
-            cards.extend(
-                all[fb + 1..surf_end]
-                    .iter()
-                    .filter(|c| matches!(c.kind(), CardKind::Surface | CardKind::Comment))
-                    .map(|c| (*c).clone()),
-            );
-        }
-        cards.push(Cst::new_card(CardKind::Blank, eol.as_str().to_owned())); // delimiter: surfaces | (empty) data
-
-        Model::from_cst(Cst::from_cards(cards, eol))
-    }
-
-    /// In-place counterpart to [`Model::clear_data_cards`]: drops the data
-    /// block (and its title/leading-`MESSAGE`-block normalisation) by
-    /// draining rather than cloning. `clear_data_cards` materialises a full
-    /// copy of every kept card into a fresh `Cst`; called once per component
-    /// of a multi-hundred-file project — its motivating use — that copy of
-    /// the (typically much larger) geometry is live at the same time as the
-    /// original, which is real memory on a big build. This mutates `self`
-    /// instead, so nothing is cloned; keep `clear_data_cards` for a caller
-    /// that still needs the original afterwards.
-    pub fn clear_data_cards_in_place(&mut self) {
+    /// Drop the data block, keeping the title, cells and surfaces — e.g.
+    /// before folding a component into a [`Model::merge`] without its own
+    /// materials and transforms. A standalone comment in the cell or surface
+    /// block stays where it is. Nothing is cloned: the data cards are
+    /// drained (clone the model first to keep the original).
+    pub fn clear_data_cards(&mut self) {
         let mut past_title = false;
         let mut blanks_seen = 0u32;
         self.cst.retain(|c| match c.kind() {
@@ -354,8 +374,8 @@ impl Model {
             let text = format!("cleared{}", self.cst.eol().as_str());
             self.cst.insert_at(0, Cst::new_card(CardKind::Title, text));
         }
-        // Always end with both delimiters, the same as `clear_data_cards`,
-        // even if the source had no surfaces (or no cells) to begin with.
+        // Always end with both delimiters, even if the source had no surfaces
+        // (or no cells) to begin with.
         while blanks_seen < 2 {
             let text = self.cst.eol().as_str().to_owned();
             self.cst.push(Cst::new_card(CardKind::Blank, text));
@@ -662,7 +682,7 @@ mod tests {
         );
         let u5 = m.extract_universe(5);
         // universe 5's cell, its surface, and its material only
-        assert_eq!(u5.num_cells(), 1);
+        assert_eq!(u5.cells().count(), 1);
         assert!(u5.cell(1).is_some());
         assert!(u5.surface(1).is_some());
         assert!(u5.surface(2).is_none());
@@ -672,10 +692,10 @@ mod tests {
 
     #[test]
     fn clear_data_cards_keeps_title_cells_surfaces_and_drops_data() {
-        let m =
+        let mut cleared =
             Model::parse("t\n1 1 -1.0 -1 imp:n=1\n2 0 -2 imp:n=1\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\n");
-        let cleared = m.clear_data_cards();
-        assert_eq!(cleared.num_cells(), 2);
+        cleared.clear_data_cards();
+        assert_eq!(cleared.cells().count(), 2);
         assert!(cleared.cell(1).is_some());
         assert!(cleared.surface(1).is_some());
         assert!(cleared.surface(2).is_some());
@@ -689,7 +709,6 @@ mod tests {
         // model that carries only data cards lands them after the surfaces
         // rather than swallowing them into the surface block.
         let data_only = Model::parse("data only\n\n\nm1 1001 1\n");
-        let mut cleared = cleared;
         cleared.merge(vec![data_only]).unwrap();
         assert!(cleared.material(1).is_some());
         assert!(cleared.to_source().contains("2 SO 6\n\nm1 1001 1\n"));
@@ -699,64 +718,66 @@ mod tests {
     fn clear_data_cards_keeps_trailing_block_comments() {
         let src = "t\n1 0 -1 imp:n=1\nc TRAILING CELL NOTE\n\n\
                    1 SO 10\nc TRAILING SURFACE NOTE\n\nM1 1001 1\n";
-        let m = Model::parse(src);
-        assert_eq!(m.to_source(), src);
+        let mut cleared = Model::parse(src);
+        assert_eq!(cleared.to_source(), src);
 
-        let cleared = m.clear_data_cards();
+        cleared.clear_data_cards();
         assert!(cleared.to_source().contains("TRAILING CELL NOTE"));
         assert!(cleared.to_source().contains("TRAILING SURFACE NOTE"));
     }
 
     #[test]
     fn merged_component_comments_survive() {
-        let filler =
+        let mut filler =
             Model::parse("f\n100 0 -100 imp:n=1 u=1\nc FILLER NOTE\n\n100 SO 3\n\nM2 1001 1\n");
-        let mut host =
-            Model::parse("h\n1 0 -1 imp:n=1\n\n1 SO 10\n\nM1 1001 1\n").clear_data_cards();
-        host.merge(vec![filler.clear_data_cards()]).unwrap();
+        filler.clear_data_cards();
+        let mut host = Model::parse("h\n1 0 -1 imp:n=1\n\n1 SO 10\n\nM1 1001 1\n");
+        host.clear_data_cards();
+        host.merge(vec![filler]).unwrap();
         assert!(host.to_source().contains("FILLER NOTE"));
     }
 
     #[test]
-    fn clear_data_cards_in_place_matches_the_cloning_version() {
+    fn clear_data_cards_always_leaves_both_delimiters() {
         let cases = [
-            "t\n1 1 -1.0 -1 imp:n=1\n2 0 -2 imp:n=1\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\n",
-            "t\n1 0 -1 imp:n=1\nc TRAILING CELL NOTE\n\n1 SO 10\nc TRAILING SURFACE NOTE\n\nM1 1001 1\n",
-            "t\n1 0 -1 imp:n=1\n\n\n", // no surfaces, no data at all
-            "t\n\n\n",                 // no cells either
+            ("t\n1 0 -1 imp:n=1\n\n\n", "t\n1 0 -1 imp:n=1\n\n\n"), // no surfaces, no data
+            ("t\n\n\n", "t\n\n\n"),                                 // no cells either
+            (
+                "t\n1 0 -1 imp:n=1\n\n1 so 5\n",
+                "t\n1 0 -1 imp:n=1\n\n1 so 5\n\n",
+            ),
         ];
-        for src in cases {
-            let cloned = Model::parse(src).clear_data_cards();
-            let mut in_place = Model::parse(src);
-            in_place.clear_data_cards_in_place();
-            assert_eq!(in_place.to_source(), cloned.to_source(), "input: {src:?}");
+        for (src, want) in cases {
+            let mut m = Model::parse(src);
+            m.clear_data_cards();
+            assert_eq!(m.to_source(), want, "input: {src:?}");
         }
     }
 
     #[test]
-    fn clear_data_cards_in_place_drops_material_and_transform_indices() {
+    fn clear_data_cards_drops_material_and_transform_indices() {
         let mut m = Model::parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\ntr1 0 0 5\n");
         assert!(m.material(1).is_some());
         assert!(m.transform(1).is_some());
-        m.clear_data_cards_in_place();
+        m.clear_data_cards();
         assert!(m.material(1).is_none());
         assert!(m.transform(1).is_none());
         assert!(m.cell(1).is_some(), "cell index must survive untouched");
     }
 
     #[test]
-    fn clear_data_cards_in_place_synthesizes_a_title_when_absent() {
+    fn clear_data_cards_synthesizes_a_title_when_absent() {
         let mut m = Model::parse("");
-        m.clear_data_cards_in_place();
+        m.clear_data_cards();
         assert_eq!(m.title(), Some("cleared"));
     }
 
     #[test]
-    fn extract_level0_takes_only_rootless_cells() {
+    fn extract_universe_0_takes_only_rootless_cells() {
         let m =
             Model::parse("t\n1 0 -1 imp:n=1\n2 0 -2 u=5 imp:n=1\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\n");
-        let root = m.extract_level0();
-        assert_eq!(root.num_cells(), 1);
+        let root = m.extract_universe(0);
+        assert_eq!(root.cells().count(), 1);
         assert!(root.cell(1).is_some());
         assert!(root.cell(2).is_none());
         assert!(root.surface(1).is_some());
@@ -778,14 +799,14 @@ mod tests {
              \nm1 1001 1\n",
         );
         let u5 = m.extract_universe(5);
-        assert_eq!(u5.num_cells(), 1);
+        assert_eq!(u5.cells().count(), 1);
         assert!(u5.cell(1).is_some());
         assert!(u5.cell(2).is_none());
         assert!(u5.surface(2).is_none());
     }
 
     #[test]
-    fn extract_level0_does_not_recurse_into_filled_sub_universes() {
+    fn extract_universe_0_does_not_recurse_into_filled_sub_universes() {
         let m = Model::parse(
             "t\n\
              1 0 -1 fill=5 imp:n=1\n\
@@ -794,8 +815,8 @@ mod tests {
              1 SO 5\n2 SO 6\n\
              \nm1 1001 1\n",
         );
-        let root = m.extract_level0();
-        assert_eq!(root.num_cells(), 1);
+        let root = m.extract_universe(0);
+        assert_eq!(root.cells().count(), 1);
         assert!(root.cell(1).is_some());
         assert!(root.cell(2).is_none());
         assert!(root.surface(2).is_none());
@@ -817,7 +838,7 @@ mod tests {
         let extracted = m.extract_cells(&[4]);
         // 4 -> LIKE 3, 3 -> #2 complement, 2 has no further refs; 1 and 5 are
         // untouched.
-        assert_eq!(extracted.num_cells(), 3);
+        assert_eq!(extracted.cells().count(), 3);
         assert!(extracted.cell(4).is_some());
         assert!(extracted.cell(3).is_some());
         assert!(extracted.cell(2).is_some());
@@ -846,7 +867,7 @@ mod tests {
     fn extract_cells_ignores_unknown_ids() {
         let m = Model::parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n");
         let extracted = m.extract_cells(&[1, 999]);
-        assert_eq!(extracted.num_cells(), 1);
+        assert_eq!(extracted.cells().count(), 1);
     }
 
     #[test]
@@ -854,7 +875,7 @@ mod tests {
         let mut a = Model::parse("t\n1 1 -1.0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n");
         let b = Model::parse("t\n2 2 -2.0 -2 imp:n=1\n\n2 SO 6\n\nm2 8016 1\n");
         assert!(a.merge(vec![b]).is_ok());
-        assert_eq!(a.num_cells(), 2);
+        assert_eq!(a.cells().count(), 2);
         assert!(a.cell(2).is_some());
         assert!(a.surface(2).is_some());
         assert!(a.material(2).is_some());
@@ -880,6 +901,6 @@ mod tests {
         assert_eq!(err[0].to_string(), "duplicate cell id 1 (models 0, 1)");
         // nothing changed
         assert_eq!(a.to_source(), before);
-        assert_eq!(a.num_cells(), 1);
+        assert_eq!(a.cells().count(), 1);
     }
 }

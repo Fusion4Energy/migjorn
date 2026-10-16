@@ -3,12 +3,16 @@
 //!
 //! These readers are strict where the rest of the projection is forgiving: a
 //! value that cannot be read in full is an `Err` naming the token, never a
-//! partial value. The same readers back `CellView::well_formed` and the parse
+//! partial value. The same readers back `Cell::well_formed` and the parse
 //! diagnostics, so a getter that returns `Err` always has a diagnostic to match.
 
 use migjorn_syntax::{Card, SyntaxKind};
+use std::fmt;
 use std::ops::Range;
 
+use crate::affine::Affine;
+use crate::diagnostic::ReadError;
+use crate::model::Model;
 use crate::scan::{float_at, int_at, kind_at, parse_int, sig};
 
 /// A transform written on a cell: `TRCL=…`, or the group after a `FILL`
@@ -17,9 +21,58 @@ use crate::scan::{float_at, int_at, kind_at, parse_int, sig};
 pub enum TransformSpec {
     /// `TRCL=5`, `TRCL=(5)`, `FILL=u (5)`: a `TRn` card.
     Number(i64),
-    /// `TRCL=(dx dy dz …)`: the values as written, in order. Their meaning
-    /// (degrees or cosines, the optional `M` entry) is the caller's to read.
-    Inline(Vec<f64>),
+    /// `TRCL=(dx dy dz …)`: the values as written, in order. `degrees` is the
+    /// star of `*TRCL` / `*FILL`: the rotation entries are angles.
+    Inline { values: Vec<f64>, degrees: bool },
+}
+
+impl TransformSpec {
+    /// The transform this names, built as MCNP builds it (see
+    /// [`Affine::from_mcnp`]); a `TRn` number is looked up in `model`.
+    ///
+    /// The error's span is empty when the problem is not in the text the
+    /// spec came from: an undefined or unreadable `TRn` card.
+    pub fn affine(&self, model: &Model) -> Result<Affine, ReadError> {
+        match self {
+            TransformSpec::Number(n) => match model.transform(*n) {
+                Some(tr) => tr
+                    .affine()
+                    .map_err(|e| ReadError::new(format!("TR{n}: {}", e.message), 0..0)),
+                None => Err(ReadError::new(format!("TR{n} is not defined"), 0..0)),
+            },
+            TransformSpec::Inline { values, degrees } => {
+                Affine::from_mcnp(values, *degrees).map_err(|e| ReadError::new(e, 0..0))
+            }
+        }
+    }
+
+    fn degrees(&self) -> Option<bool> {
+        match self {
+            TransformSpec::Number(_) => None,
+            TransformSpec::Inline { degrees, .. } => Some(*degrees),
+        }
+    }
+}
+
+/// Writes the value as MCNP reads it on a cell: `5`, or `(1 0 0 …)`. The star
+/// of an inline transform in degrees belongs to the keyword (`*TRCL`), so it
+/// is not written here.
+impl fmt::Display for TransformSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TransformSpec::Number(n) => write!(f, "{n}"),
+            TransformSpec::Inline { values, .. } => {
+                f.write_str("(")?;
+                for (i, v) in values.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
 }
 
 /// One element of a lattice fill array.
@@ -32,7 +85,7 @@ pub struct FillEntry {
 
 /// A cell's `FILL` / `*FILL` value.
 #[derive(Debug, Clone, PartialEq)]
-pub enum FillSpec {
+pub enum Fill {
     /// `FILL=u`, optionally followed by a `(…)` transform.
     Single {
         universe: i64,
@@ -42,9 +95,85 @@ pub enum FillSpec {
     Array {
         /// Inclusive index ranges, i then j then k.
         ranges: [(i32, i32); 3],
-        /// One entry per element, i fastest, `nR` already expanded.
+        /// One entry per element, i fastest, shortcuts expanded.
         entries: Vec<FillEntry>,
     },
+}
+
+impl Fill {
+    /// `FILL=universe`, with no transform.
+    pub fn universe(universe: i64) -> Fill {
+        Fill::Single {
+            universe,
+            transform: None,
+        }
+    }
+
+    /// Every universe the fill names, in order (an array's, element by
+    /// element), sign as written.
+    pub fn universes(&self) -> Vec<i64> {
+        match self {
+            Fill::Single { universe, .. } => vec![*universe],
+            Fill::Array { entries, .. } => entries.iter().map(|e| e.universe).collect(),
+        }
+    }
+
+    fn transforms(&self) -> Vec<&TransformSpec> {
+        match self {
+            Fill::Single { transform, .. } => transform.iter().collect(),
+            Fill::Array { entries, .. } => entries
+                .iter()
+                .filter_map(|e| e.transform.as_ref())
+                .collect(),
+        }
+    }
+
+    /// The parameter text that writes this fill: `fill=2 (3)`, `*fill=2 (0 0 5 30 60 90 …)`,
+    /// `fill=0:1 0:0 0:0 4 5`. `None` when inline transforms mix degrees and
+    /// cosines, which one `FILL` keyword cannot say.
+    pub fn to_param(&self) -> Option<String> {
+        let mut degrees = None;
+        for t in self.transforms() {
+            match (degrees, t.degrees()) {
+                (_, None) => {}
+                (None, Some(d)) => degrees = Some(d),
+                (Some(a), Some(b)) if a != b => return None,
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        if degrees == Some(true) {
+            out.push('*');
+        }
+        out.push_str("fill=");
+        // In a fill, a TRn number is parenthesized too: `fill=2 (30)`.
+        let push_entry = |out: &mut String, universe: i64, transform: &Option<TransformSpec>| {
+            out.push_str(&universe.to_string());
+            match transform {
+                Some(TransformSpec::Number(n)) => out.push_str(&format!(" ({n})")),
+                Some(t) => out.push_str(&format!(" {t}")),
+                None => {}
+            }
+        };
+        match self {
+            Fill::Single {
+                universe,
+                transform,
+            } => push_entry(&mut out, *universe, transform),
+            Fill::Array { ranges, entries } => {
+                for (lo, hi) in ranges {
+                    out.push_str(&format!("{lo}:{hi} "));
+                }
+                for (i, e) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    push_entry(&mut out, e.universe, &e.transform);
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Number of values MCNP 6.2 accepts on a transform, checked against MCNP
@@ -110,7 +239,12 @@ pub(crate) fn transform_length_message(n: usize) -> String {
 }
 
 /// The inside of a transform group (parentheses excluded), or a bare `TRCL=n`.
-fn transform_group(card: &Card, toks: &[usize], span: Range<usize>) -> Read<TransformSpec> {
+fn transform_group(
+    card: &Card,
+    toks: &[usize],
+    span: Range<usize>,
+    degrees: bool,
+) -> Read<TransformSpec> {
     match toks {
         [] => fail(span, "empty transform `()`".to_owned()),
         [k] => match int_at(card, *k).filter(|&n| n > 0) {
@@ -139,19 +273,19 @@ fn transform_group(card: &Card, toks: &[usize], span: Range<usize>) -> Read<Tran
             if !transform_length_ok(values.len(), true) {
                 return fail(span, transform_length_message(values.len()));
             }
-            Ok(TransformSpec::Inline(values))
+            Ok(TransformSpec::Inline { values, degrees })
         }
     }
 }
 
 /// A `( … )` group starting at `toks[0]`, which must be the `(`. Returns the
 /// transform and how many tokens the group used, parentheses included.
-fn paren_group(card: &Card, toks: &[usize]) -> Read<(TransformSpec, usize)> {
+fn paren_group(card: &Card, toks: &[usize], degrees: bool) -> Read<(TransformSpec, usize)> {
     debug_assert_eq!(kind_at(card, toks[0]), Some(SyntaxKind::LParen));
     for (n, &k) in toks.iter().enumerate().skip(1) {
         match kind_at(card, k) {
             Some(SyntaxKind::RParen) => {
-                let spec = transform_group(card, &toks[1..n], toks[0]..k + 1)?;
+                let spec = transform_group(card, &toks[1..n], toks[0]..k + 1, degrees)?;
                 return Ok((spec, n + 1));
             }
             Some(SyntaxKind::LParen) => {
@@ -163,16 +297,16 @@ fn paren_group(card: &Card, toks: &[usize]) -> Read<(TransformSpec, usize)> {
     fail(whole(toks), "transform `(` is never closed".to_owned())
 }
 
-/// Read a `TRCL` value.
-pub(crate) fn read_trcl(card: &Card, value: &Range<usize>) -> Read<TransformSpec> {
+/// Read a `TRCL` value; `degrees` is the keyword's star.
+pub(crate) fn read_trcl(card: &Card, value: &Range<usize>, degrees: bool) -> Read<TransformSpec> {
     let toks = sig_tokens(card, value);
     let Some(&first) = toks.first() else {
         return fail(value.clone(), "TRCL has no value".to_owned());
     };
     let (spec, used) = if kind_at(card, first) == Some(SyntaxKind::LParen) {
-        paren_group(card, &toks)?
+        paren_group(card, &toks, degrees)?
     } else if toks.len() == 1 {
-        (transform_group(card, &toks, whole(&toks))?, 1)
+        (transform_group(card, &toks, whole(&toks), degrees)?, 1)
     } else {
         // MCNP reads `TRCL=5 0 0` as `TRCL=5` and ignores the rest or
         // fails, depending on the count; it is never an inline transform.
@@ -193,8 +327,9 @@ pub(crate) fn read_trcl(card: &Card, value: &Range<usize>) -> Read<TransformSpec
     Ok(spec)
 }
 
-/// Read a `FILL` value, single or lattice array.
-pub(crate) fn read_fill(card: &Card, value: &Range<usize>) -> Read<FillSpec> {
+/// Read a `FILL` value, single or lattice array; `degrees` is the keyword's
+/// star.
+pub(crate) fn read_fill(card: &Card, value: &Range<usize>, degrees: bool) -> Read<Fill> {
     let toks = sig_tokens(card, value);
     if toks.is_empty() {
         return fail(value.clone(), "FILL has no value".to_owned());
@@ -211,13 +346,13 @@ pub(crate) fn read_fill(card: &Card, value: &Range<usize>) -> Read<FillSpec> {
         }
     }
     if array {
-        read_fill_array(card, &toks)
+        read_fill_array(card, &toks, degrees)
     } else {
-        read_fill_single(card, &toks)
+        read_fill_single(card, &toks, degrees)
     }
 }
 
-fn read_fill_single(card: &Card, toks: &[usize]) -> Read<FillSpec> {
+fn read_fill_single(card: &Card, toks: &[usize], degrees: bool) -> Read<Fill> {
     let u = toks[0];
     let Some(universe) = int_at(card, u) else {
         return fail(
@@ -229,7 +364,7 @@ fn read_fill_single(card: &Card, toks: &[usize]) -> Read<FillSpec> {
     let mut used = 1;
     if let Some(&k) = toks.get(1) {
         if kind_at(card, k) == Some(SyntaxKind::LParen) {
-            let (spec, n) = paren_group(card, &toks[1..])?;
+            let (spec, n) = paren_group(card, &toks[1..], degrees)?;
             transform = Some(spec);
             used += n;
         }
@@ -240,13 +375,13 @@ fn read_fill_single(card: &Card, toks: &[usize]) -> Read<FillSpec> {
             format!("unexpected `{}` in FILL", card.token_text(extra)),
         );
     }
-    Ok(FillSpec::Single {
+    Ok(Fill::Single {
         universe,
         transform,
     })
 }
 
-fn read_fill_array(card: &Card, toks: &[usize]) -> Read<FillSpec> {
+fn read_fill_array(card: &Card, toks: &[usize], degrees: bool) -> Read<Fill> {
     let mut ranges = [(0i32, 0i32); 3];
     let mut at = 0;
     for range in &mut ranges {
@@ -337,7 +472,7 @@ fn read_fill_array(card: &Card, toks: &[usize]) -> Read<FillSpec> {
         .map(Shortcut::read);
         match (kind, shortcut) {
             (Some(SyntaxKind::LParen), _) => {
-                let (spec, n) = paren_group(card, &toks[at..])?;
+                let (spec, n) = paren_group(card, &toks[at..], degrees)?;
                 let span = toks[at]..toks[at + n - 1] + 1;
                 match prev {
                     Prev::Entry => {}
@@ -420,7 +555,7 @@ fn read_fill_array(card: &Card, toks: &[usize]) -> Read<FillSpec> {
             ),
         );
     }
-    Ok(FillSpec::Array {
+    Ok(Fill::Array {
         ranges,
         entries: entries.list,
     })
@@ -603,22 +738,29 @@ mod tests {
     use super::*;
     use crate::Model;
 
-    fn fill(src: &str) -> Result<(FillSpec, bool), String> {
+    fn fill(src: &str) -> Result<Fill, String> {
         let m = Model::parse(&format!("t\n{src}\n\n1 SO 5\n\nm1 1001 1\n"));
-        let got = m.cells().next().unwrap().fill_spec().expect("has a fill");
-        got
+        let got = m.cells().next().unwrap().fill();
+        got.map(|f| f.expect("has a fill")).map_err(|e| e.message)
     }
 
-    fn trcl(src: &str) -> Result<(TransformSpec, bool), String> {
+    fn trcl(src: &str) -> Result<TransformSpec, String> {
         let m = Model::parse(&format!("t\n{src}\n\n1 SO 5\n\n"));
-        let got = m.cells().next().unwrap().trcl().expect("has a trcl");
-        got
+        let got = m.cells().next().unwrap().trcl();
+        got.map(|t| t.expect("has a trcl")).map_err(|e| e.message)
+    }
+
+    fn inline(values: &[f64], degrees: bool) -> TransformSpec {
+        TransformSpec::Inline {
+            values: values.to_vec(),
+            degrees,
+        }
     }
 
     /// The universes of a 4-element fill array, or the error.
     fn universes(entries: &str) -> Result<Vec<i64>, String> {
-        let (spec, _) = fill(&format!("1 0 -1 lat=1 fill=0:3 0:0 0:0 {entries}"))?;
-        let FillSpec::Array { entries, .. } = spec else {
+        let spec = fill(&format!("1 0 -1 lat=1 fill=0:3 0:0 0:0 {entries}"))?;
+        let Fill::Array { entries, .. } = spec else {
             panic!("not an array")
         };
         Ok(entries.iter().map(|e| e.universe).collect())
@@ -626,8 +768,8 @@ mod tests {
 
     /// Indices of the entries that carry a transform.
     fn transformed(entries: &str) -> Vec<usize> {
-        let (spec, _) = fill(&format!("1 0 -1 lat=1 fill=0:3 0:0 0:0 {entries}")).unwrap();
-        let FillSpec::Array { entries, .. } = spec else {
+        let spec = fill(&format!("1 0 -1 lat=1 fill=0:3 0:0 0:0 {entries}")).unwrap();
+        let Fill::Array { entries, .. } = spec else {
             panic!("not an array")
         };
         (0..entries.len())
@@ -639,30 +781,24 @@ mod tests {
     fn single_fill_with_and_without_transforms() {
         assert_eq!(
             fill("1 0 -1 fill=5").unwrap(),
-            (
-                FillSpec::Single {
-                    universe: 5,
-                    transform: None
-                },
-                false
-            )
+            Fill::Single {
+                universe: 5,
+                transform: None
+            }
         );
         assert_eq!(
-            fill("1 0 -1 fill=5 (3)").unwrap().0,
-            FillSpec::Single {
+            fill("1 0 -1 fill=5 (3)").unwrap(),
+            Fill::Single {
                 universe: 5,
                 transform: Some(TransformSpec::Number(3))
             }
         );
         assert_eq!(
             fill("1 0 -1 *fill=5(1 2 3)").unwrap(),
-            (
-                FillSpec::Single {
-                    universe: 5,
-                    transform: Some(TransformSpec::Inline(vec![1.0, 2.0, 3.0]))
-                },
-                true
-            )
+            Fill::Single {
+                universe: 5,
+                transform: Some(inline(&[1.0, 2.0, 3.0], true))
+            }
         );
         // MCNP accepts a two-value displacement
         assert!(fill("1 0 -1 fill=5 (1 2)").is_ok());
@@ -698,8 +834,8 @@ mod tests {
         // after `nM` and after the end of an interpolation
         assert_eq!(transformed("1 2M (1) 3 3"), vec![1]);
         assert_eq!(transformed("1 1I 3 (1) 3"), vec![2]);
-        let (spec, _) = fill("1 0 -1 lat=1 fill=0:1 0:0 0:0 4 (4) -7 (0.5 0 0)").unwrap();
-        let FillSpec::Array { entries, .. } = spec else {
+        let spec = fill("1 0 -1 lat=1 fill=0:1 0:0 0:0 4 (4) -7 (0.5 0 0)").unwrap();
+        let Fill::Array { entries, .. } = spec else {
             panic!()
         };
         assert_eq!(
@@ -711,7 +847,7 @@ mod tests {
                 },
                 FillEntry {
                     universe: -7,
-                    transform: Some(TransformSpec::Inline(vec![0.5, 0.0, 0.0]))
+                    transform: Some(inline(&[0.5, 0.0, 0.0], false))
                 },
             ]
         );
@@ -746,23 +882,18 @@ mod tests {
 
     #[test]
     fn trcl_forms() {
+        assert_eq!(trcl("1 0 -1 trcl=111").unwrap(), TransformSpec::Number(111));
+        assert_eq!(trcl("1 0 -1 trcl=(5)").unwrap(), TransformSpec::Number(5));
         assert_eq!(
-            trcl("1 0 -1 trcl=111").unwrap(),
-            (TransformSpec::Number(111), false)
+            trcl("1 0 -1 trcl=(284.0 1 0)").unwrap(),
+            inline(&[284.0, 1.0, 0.0], false)
         );
-        assert_eq!(trcl("1 0 -1 trcl=(5)").unwrap().0, TransformSpec::Number(5));
         assert_eq!(
-            trcl("1 0 -1 trcl=(284.0 1 0)").unwrap().0,
-            TransformSpec::Inline(vec![284.0, 1.0, 0.0])
-        );
-        let (spec, starred) =
-            trcl("1 0 -1 *trcl=(314.0 0 0  30 60 90  120 30 90  90 90 0)").unwrap();
-        assert!(starred);
-        assert_eq!(
-            spec,
-            TransformSpec::Inline(vec![
-                314.0, 0.0, 0.0, 30.0, 60.0, 90.0, 120.0, 30.0, 90.0, 90.0, 90.0, 0.0
-            ])
+            trcl("1 0 -1 *trcl=(314.0 0 0  30 60 90  120 30 90  90 90 0)").unwrap(),
+            inline(
+                &[314.0, 0.0, 0.0, 30.0, 60.0, 90.0, 120.0, 30.0, 90.0, 90.0, 90.0, 0.0],
+                true
+            )
         );
         // value counts MCNP accepts inline: 2, 3, 6, 9, 12, 13
         let values = "5 0 0 1 0 0 0 1 0 0 0 1 1".split(' ').collect::<Vec<_>>();
@@ -776,6 +907,37 @@ mod tests {
             .unwrap_err()
             .contains("in parentheses"));
         assert!(trcl("1 0 -1 trcl=(0)").unwrap_err().contains("positive"));
+    }
+
+    #[test]
+    fn specs_resolve_to_transforms() {
+        let m =
+            Model::parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n\n*tr2 1 2 3 90 0 90 180 90 90 90 90 180\n");
+        let n = TransformSpec::Number(2).affine(&m).unwrap();
+        assert_eq!(n.translation, [1.0, 2.0, 3.0]);
+        assert!(n.is_reflection());
+        assert!(TransformSpec::Number(3)
+            .affine(&m)
+            .unwrap_err()
+            .message
+            .contains("TR3"));
+        let i = inline(&[0.0, 0.0, 5.0], false).affine(&m).unwrap();
+        assert_eq!(i.apply([1.0, 0.0, 0.0]), [1.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn fills_render_as_parameters() {
+        assert_eq!(Fill::universe(3).to_param().unwrap(), "fill=3");
+        let f = Fill::Single {
+            universe: 3,
+            transform: Some(inline(&[1.0, 0.5, -2.0], true)),
+        };
+        assert_eq!(f.to_param().unwrap(), "*fill=3 (1 0.5 -2)");
+        // what renders reads back the same
+        assert_eq!(
+            fill(&format!("1 0 -1 {}", f.to_param().unwrap())).unwrap(),
+            f
+        );
     }
 
     #[test]

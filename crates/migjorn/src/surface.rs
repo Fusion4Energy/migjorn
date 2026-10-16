@@ -3,7 +3,9 @@
 use migjorn_syntax::{Card, SyntaxKind};
 use std::ops::Range;
 
+use crate::diagnostic::ReadError;
 use crate::scan::{float_at, int_at, kind_at, next, sig, text_at};
+use crate::values::Values;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SurfaceLayout {
@@ -89,74 +91,151 @@ pub(crate) fn mnemonic<'a>(card: &'a Card, l: &SurfaceLayout) -> Option<&'a str>
     l.mnemonic_tok.and_then(|i| text_at(card, i))
 }
 
-/// Token indices of the surface's coefficients, in file order. The edit-side
-/// companion to [`coeffs`]: it stops at the same first non-numeric token, so a
-/// coefficient's read value and its editable token stay in lockstep.
-pub(crate) fn coeff_tokens(card: &Card, l: &SurfaceLayout) -> Vec<usize> {
+/// Token indices of the surface's coefficients, in file order, when every
+/// one is a plain number; `None` when a shortcut (`2R`, `1I`, ...) stands for
+/// several, so a coefficient has no token of its own to edit.
+pub(crate) fn coeff_tokens(card: &Card, l: &SurfaceLayout) -> Option<Vec<usize>> {
     let mut out = Vec::new();
     let mut i = l.coeffs_start;
     let end = card.tokens().len();
-    while i < end {
-        let Some(k) = sig(card, i) else { break };
-        if k >= end {
-            break;
-        }
-        if float_at(card, k).is_none() {
-            break;
-        }
+    while let Some(k) = sig(card, i).filter(|&k| k < end) {
+        float_at(card, k)?;
         out.push(k);
         i = k + 1;
     }
-    out
+    Some(out)
 }
 
-/// The first coefficient that is not a number, as a token range and a message.
-/// Coefficients are read up to it, so anything from it on would be lost; the
-/// surface is not well formed instead. Shortcuts (`2R`, `3J`) are not expanded
-/// and land here too.
+/// The coefficient values, shortcuts expanded the way MCNP reads them on a
+/// surface card (a `J` is 0).
+pub(crate) fn coeffs(card: &Card, l: &SurfaceLayout) -> Result<Vec<f64>, ReadError> {
+    let end = card.tokens().len();
+    // The common case, every coefficient a plain number, in one pass.
+    let mut out = Vec::new();
+    let mut i = l.coeffs_start;
+    while let Some(k) = sig(card, i).filter(|&k| k < end) {
+        match float_at(card, k) {
+            Some(v) => out.push(v),
+            None => {
+                let values = Values::new(card, l.coeffs_start, end);
+                return Ok(values
+                    .expand()?
+                    .into_iter()
+                    .map(|v| v.unwrap_or(0.0))
+                    .collect());
+            }
+        }
+        i = k + 1;
+    }
+    Ok(out)
+}
+
+/// The first coefficient that cannot be read, or a coefficient count MCNP
+/// rejects for the mnemonic, as a token range and a message.
 pub(crate) fn coeff_problem(card: &Card, l: &SurfaceLayout) -> Option<(Range<usize>, String)> {
     let end = card.tokens().len();
     let mut i = l.coeffs_start;
-    while let Some(k) = sig(card, i) {
-        if k >= end {
-            break;
-        }
+    let mut count = 0;
+    while let Some(k) = sig(card, i).filter(|&k| k < end) {
         if float_at(card, k).is_none() {
-            return Some((k..k + 1, non_number_message(card.token_text(k))));
+            return match coeffs(card, l) {
+                Err(e) => Some((token_range(card, &e.span), e.message)),
+                Ok(values) => arity_problem(mnemonic(card, l)?, values.len())
+                    .map(|message| (l.coeffs_start..end, message)),
+            };
         }
+        count += 1;
         i = k + 1;
     }
-    None
+    arity_problem(mnemonic(card, l)?, count).map(|message| (l.coeffs_start..end, message))
 }
 
-/// Message for a token that should be a number in a value list.
-pub(crate) fn non_number_message(text: &str) -> String {
-    let shortcut = text
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .to_ascii_lowercase();
-    if !text.is_empty() && matches!(shortcut.as_str(), "r" | "i" | "j" | "m" | "ilog") {
-        format!("shortcut `{text}` is not supported here")
+/// The coefficient counts MCNP accepts for a surface mnemonic, as
+/// `(accepted counts, at least)`: `P` takes any count from 4 on. `None` for a
+/// mnemonic not listed, which is not checked. Measured on MCNP 6.2: any other
+/// count is "number of entries is incorrect" (`docs/03-mcnp-reference.md`,
+/// "Surface coefficient counts").
+fn arity(mnemonic: &str) -> Option<(&'static [usize], bool)> {
+    // Every checked mnemonic is 1 to 3 bytes: lowercase it on the stack, as
+    // this runs for every surface at parse.
+    let bytes = mnemonic.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 {
+        return None;
+    }
+    let mut buf = [0u8; 3];
+    for (b, c) in buf.iter_mut().zip(bytes) {
+        *b = c.to_ascii_lowercase();
+    }
+    Some(match std::str::from_utf8(&buf[..bytes.len()]).ok()? {
+        "p" => (&[4], true),
+        "px" | "py" | "pz" | "so" | "cx" | "cy" | "cz" => (&[1], false),
+        "sx" | "sy" | "sz" => (&[2], false),
+        "c/x" | "c/y" | "c/z" => (&[3], false),
+        "s" => (&[4], false),
+        "kx" | "ky" | "kz" => (&[2, 3], false),
+        "k/x" | "k/y" | "k/z" => (&[4, 5], false),
+        "tx" | "ty" | "tz" | "rpp" => (&[6], false),
+        "x" | "y" | "z" => (&[2, 4, 6], false),
+        "sq" | "gq" => (&[10], false),
+        "sph" => (&[1, 4], false),
+        "rcc" | "ell" => (&[7], false),
+        "trc" => (&[8], false),
+        "box" => (&[9, 12], false),
+        "rec" => (&[10, 12], false),
+        "rhp" | "hex" => (&[7, 8, 9, 10, 11, 12, 13, 14, 15], false),
+        "wed" => (&[12], false),
+        "arb" => (&[30], false),
+        _ => return None,
+    })
+}
+
+/// Why `count` coefficients are not accepted for `mnemonic`, or `None` when
+/// they are (or the mnemonic is not checked).
+pub(crate) fn arity_problem(mnemonic: &str, count: usize) -> Option<String> {
+    let (counts, at_least) = arity(mnemonic)?;
+    let ok = if at_least {
+        count >= counts[0]
     } else {
-        format!("`{text}` is not a number")
+        counts.contains(&count)
+    };
+    if ok {
+        return None;
     }
+    let expected = if at_least {
+        format!("at least {}", counts[0])
+    } else if counts.len() > 2 && counts.windows(2).all(|w| w[1] == w[0] + 1) {
+        format!("{} to {}", counts[0], counts[counts.len() - 1])
+    } else {
+        let mut s = String::new();
+        for (k, c) in counts.iter().enumerate() {
+            if k > 0 {
+                s.push_str(if k + 1 == counts.len() { " or " } else { ", " });
+            }
+            s.push_str(&c.to_string());
+        }
+        s
+    };
+    let noun = if counts == [1] && !at_least {
+        "coefficient"
+    } else {
+        "coefficients"
+    };
+    Some(format!(
+        "{} takes {expected} {noun}, not {count}",
+        mnemonic.to_ascii_uppercase()
+    ))
 }
 
-/// Coefficients up to the first token that is not a number; see
-/// [`coeff_problem`] for what makes the surface not well formed.
-pub(crate) fn coeffs(card: &Card, l: &SurfaceLayout) -> Vec<f64> {
-    let mut out = Vec::new();
-    let mut i = l.coeffs_start;
-    let end = card.tokens().len();
-    while i < end {
-        let Some(k) = sig(card, i) else { break };
-        if k >= end {
-            break;
-        }
-        match float_at(card, k) {
-            Some(v) => out.push(v),
-            None => break,
-        }
-        i = k + 1;
-    }
-    out
+/// The tokens covering byte range `span` of the card.
+pub(crate) fn token_range(card: &Card, span: &Range<usize>) -> Range<usize> {
+    let toks = card.tokens();
+    let start = toks
+        .iter()
+        .position(|t| t.end() as usize > span.start)
+        .unwrap_or(toks.len());
+    let end = toks
+        .iter()
+        .rposition(|t| (t.start as usize) < span.end)
+        .map_or(start, |i| i + 1);
+    start..end.max(start)
 }

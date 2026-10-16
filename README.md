@@ -15,7 +15,12 @@ bindings.
   emission all stay sub-second — most well under a millisecond (see
   `docs/04-performance-budget.md`).
 - **General-purpose** — typed views of cells (with geometry expressions),
-  surfaces, transforms, materials, and a generic view of every other data card.
+  surfaces, transforms, materials, and every other data card (head, value
+  lists, keyword entries).
+- **MCNP-faithful** — values are read the way MCNP reads them: shortcuts
+  (`2R`, `3I`, `1.5M`, `2ILOG`, `J`) are expanded and transforms (`TRn`,
+  `TRCL`, `FILL`) are built into an affine map with MCNP's conventions, each
+  rule checked by running MCNP 6.2 and 6.3.
 - **Editable** — whole-geometry renumbering updates definitions *and* every
   reference (signed surfaces, `#n` complements, `LIKE n`) consistently.
 - **Recoverable** — never panics on malformed input; collects diagnostics.
@@ -31,13 +36,17 @@ bindings.
 ## Rust
 
 ```rust
-use migjorn::Model;
+use migjorn::IdKind;
 
-let mut model = Model::parse(std::fs::read_to_string("model.mcnp")?);
+let mut model = migjorn::parse(&std::fs::read_to_string("model.mcnp")?);
 for s in model.surfaces() {
-    println!("{} {} {:?}", s.id, s.kind.mnemonic(), s.coeffs);
+    println!("{:?} {:?} {:?}", s.id(), s.mnemonic(), s.coeffs()?);
 }
-model.renumber_surfaces(|id| id + 1000); // defs + all references
+let tr = model.transform(5).unwrap().affine()?; // as MCNP builds it
+println!("TR5 moves the origin to {:?}", tr.apply([0.0; 3]));
+
+model.cell_mut(10).unwrap().set_material(3)?; // edit one card in place
+model.renumber(IdKind::Surface, |id| id + 1000); // defs + all references
 std::fs::write("out.mcnp", model.to_source())?;
 ```
 
@@ -49,11 +58,32 @@ pip install migjorn
 
 ```python
 import migjorn
-model = migjorn.Model.from_file("model.mcnp")
+model = migjorn.Model.from_file("model.mcnp")       # str or pathlib.Path
 print(model.surface(113).coeffs)
-model.offset_surfaces(1_000_000)     # or model.renumber_surfaces({1: 100, ...})
+print(model.transform(5).affine.translation)
+
+cell = model.cell(10)
+cell.material = 3                     # void <-> real handled
+cell.universe = 2
+cell.set_importance("n", 1)
+
+mat = model.material(3)
+mat.set_fraction("92235", 0.05)       # an entry by ZAID or index
+mat.add_entry("8016.80c", 2.0)
+
+model.data_card("e4").words = [1e-6, "9log", 20]
+fmesh_keys = ["geom", "origin", "imesh", "iints", "jmesh", "jints", "kmesh", "kints"]
+model.data_card("fmesh14").set_keyword("imesh", "10 20", fmesh_keys)
+
+model.offset("surface", 1_000_000)    # or model.renumber("surface", {1: 100, ...})
+for problem in model.validate():      # dangling references, typed
+    print(problem.kind, problem.id, problem)
 model.save("out.mcnp")
 ```
+
+An edit MCNP would reject raises `ValueError` and changes nothing. That
+covers an unreadable card, a coefficient count the surface does not take,
+and a cell parameter given twice.
 
 To build from source instead, build the extension with maturin and run the
 self-contained showcase (no external model file needed):

@@ -60,22 +60,34 @@ complement and `LIKE n` base. The same holds for materials, transforms and
 universes. A renumber that updates definitions but misses a reference is a
 correctness bug, not a cosmetic one.
 
-Tallies are the one family where this does not (yet) extend to references:
-`renumber_tallies` moves each tally card's own id, but a cell/surface number
-used as a tally *bin* (`f4:n 1 2 3`) is not currently rewritten by
-`renumber_cells`/`renumber_surfaces`. See `03-mcnp-reference.md`.
+Data cards are references too: tally bins, `CF`/`SF`/`FS`, `FM` materials,
+`SDEF CEL=` and the source distributions it names, `FMESH TR=`, `PTRAC`,
+`PERT`, `WWG`, the `U`/`FILL`/`TRCL` data cards, vertical-format rows, ... One
+table (`refs.rs`) says which values of which card are ids, and both
+`renumber` and `validate` read it, so the two cannot disagree. Ids a renumber
+cannot follow with certainty (an `xM` among ids, a `T` source distribution)
+are returned by `renumber`, not silently left behind. See
+`03-mcnp-reference.md`.
+
+Cards that hold one entry per cell (`IMP:n`, `VOL`, `U`, a vertical-format
+row, ...) or per surface (`AREA`) are positional: removing a cell removes its
+entry from each, or every later cell would take its neighbour's value.
 
 ## Non-goals
 
 - **Not** a physics/transport engine — we parse and edit input, we don't run it.
 - **Not** a semantic validator beyond the cheap consistency checks `validate()`
-  already offers (dangling references, duplicate ids, undefined transforms).
+  already offers (dangling references, from cells, surfaces and data cards).
 - **Not** a normalizer/pretty-printer — we preserve the user's formatting; we
   never reflow or "clean up" a card the user didn't touch.
-- Full modelling of every exotic data card's grammar is **out of scope** at the moment: data
-  cards we don't specifically type are still lexed, round-tripped, and
-  renumber-scanned generically. We type the cards the API exposes (cells,
-  surfaces, `Mn`, `TRn`, tallies, `fill`/`u`/`trcl`); the rest pass through.
+- Full modelling of every exotic data card's grammar is **out of scope**: data
+  cards we don't specifically type are lexed, round-tripped and renumber-scanned
+  generically. Every data card's head (`mnemonic`, `number`, `:particle`, `*`),
+  its value list (shortcuts expanded as MCNP expands them) and, given its
+  keyword set, its `keyword [=] values` entries are readable generically; what
+  they *mean* (a mesh, a source) is the caller's. We type the cards the API
+  exposes: cells, surfaces, `Mn`, `TRn` (built into an `Affine` transform),
+  `fill`/`u`/`trcl`.
 
 ## Definition of done
 

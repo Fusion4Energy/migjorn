@@ -21,7 +21,8 @@ all in interactive time.
 4. **Consistent reads**: a read after a write sees the write, with no explicit
    flush/materialize step.
 5. **Definitions and references renumber together** (surfaces + geometry senses;
-   cells + `#n`/`LIKE n`; materials + `Mn`/`MTn`/`MXn`; transforms; universes).
+   cells + `#n`/`LIKE n`; materials + `Mn`/`MTn`/`MXn`; transforms; universes;
+   and every data card naming one: tallies, sources, `PTRAC`, ...).
 
 ## Read in this order
 
@@ -38,13 +39,17 @@ all in interactive time.
 5. [`05-parallelism-overhead.md`](05-parallelism-overhead.md) — why more
    threads can make a multi-model workload slower (kernel time, not compute),
    root-caused via profiling `gitronics`, and the required fixes.
+6. [`06-public-api.md`](06-public-api.md) — the public API's shape (Rust and
+   Python), the reasoning behind it, the migration table from the previous
+   API, and recommendations.
 
 ## Crate layout
 
 - `migjorn-syntax` — lexer + per-card CST (`Cst`, `Card`, `Token`, `SyntaxKind`);
   losslessness and structural-edit primitives.
-- `migjorn` — typed `Model`: projection, editing, renumber, compose, validate.
-  The single Rust facade.
+- `migjorn` — typed `Model`: views and mutable handles, value lists and
+  transforms read the way MCNP reads them, renumber, compose, validate. The
+  single Rust facade.
 - `migjorn-py` — PyO3 + maturin (`abi3`) bindings; the `migjorn` Python module.
 
 ## Build & test

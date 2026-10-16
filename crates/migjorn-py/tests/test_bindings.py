@@ -11,7 +11,7 @@ specifically:
 - live-handle semantics: a handle into a removed card must raise, not read
   garbage or panic across the boundary
 - diagnostics content surviving the boundary intact
-- the composition API (validate / merge / extract_universe / extract_level0 /
+- the composition API (validate / merge / extract_universe /
   extract_cells) and the per-field mutators (set_coeff(s), set_fraction,
   set_zaid, ...)
 
@@ -62,7 +62,7 @@ mt99
 def test_no_such_field_raises_value_error() -> None:
     # cell 2 is void: no density field exists to set.
     model = migjorn.parse(MODEL)
-    with pytest.raises(ValueError, match="does not exist on this card"):
+    with pytest.raises(ValueError, match="cell 2 is void, so it has no density"):
         cell = model.cell(2)
         assert cell is not None
         cell.density = -2.0
@@ -71,7 +71,7 @@ def test_no_such_field_raises_value_error() -> None:
 def test_add_card_with_no_matching_block_raises_value_error() -> None:
     # A model with no data block at all: nowhere to append a material.
     model = migjorn.parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n")
-    with pytest.raises(ValueError, match="no block of that kind"):
+    with pytest.raises(ValueError, match="no block of this kind"):
         model.add_material("m1 1001 1")
 
 
@@ -102,10 +102,7 @@ def test_merge_error_reports_every_conflicting_id() -> None:
 def test_using_a_removed_handle_raises_value_error(get_handle) -> None:
     model = migjorn.parse(MODEL)
     handle = get_handle(model)
-    if isinstance(handle, migjorn.Cell):
-        model.remove_cell(2)
-    else:
-        model.remove_surface(2)
+    get_handle(model).remove()
     with pytest.raises(ValueError):
         handle.id  # noqa: B018 - accessing the getter is the point
 
@@ -114,7 +111,7 @@ def test_removed_material_handle_raises_on_every_getter() -> None:
     model = migjorn.parse(MODEL)
     mat = model.material(1)
     assert mat is not None
-    model.remove_material(1)
+    model.material(1).remove()
     with pytest.raises(ValueError):
         mat.entries  # noqa: B018 - accessing the getter is the point
     with pytest.raises(ValueError):
@@ -127,7 +124,7 @@ def test_a_stale_handle_from_before_an_unrelated_edit_still_resolves() -> None:
     model = migjorn.parse(MODEL)
     fuel = model.cell(1)
     assert fuel is not None
-    model.remove_cell(3)
+    model.cell(3).remove()
     assert fuel.id == 1
     assert fuel.material == 1
 
@@ -170,7 +167,7 @@ def test_validate_reports_dangling_references() -> None:
         "t\n1 1 -1.0 -99 imp:n=1\n2 0 -1 #7 fill=3 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n"
     )
     problems = model.validate()
-    joined = "\n".join(problems)
+    joined = "\n".join(str(p) for p in problems)
     assert "undefined surface 99" in joined
     assert "undefined cell 7" in joined
     assert "undefined universe 3" in joined
@@ -194,11 +191,11 @@ def test_extract_universe_pulls_only_its_dependencies() -> None:
     assert u5.material(2) is None
 
 
-def test_extract_level0_takes_only_rootless_cells() -> None:
+def test_extract_universe_0_takes_only_rootless_cells() -> None:
     model = migjorn.parse(
         "t\n1 0 -1 imp:n=1\n2 0 -2 u=5 imp:n=1\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\n"
     )
-    root = model.extract_level0()
+    root = model.extract_universe(0)
     assert root.num_cells == 1
     assert root.cell(2) is None
 
@@ -261,8 +258,10 @@ def test_surface_set_coeff_and_set_coeffs() -> None:
     assert surf is not None
     surf.set_coeff(0, 9.0)
     assert surf.coeffs == [9.0]
-    surf.coeffs = [1.0, 2.0]
-    assert surf.coeffs == [1.0, 2.0]
+    with pytest.raises(ValueError, match="SO takes 1 coefficient, not 2"):
+        surf.coeffs = [1.0, 2.0]
+    surf.coeffs = [3.0]
+    assert surf.coeffs == [3.0]
 
 
 def test_material_set_fraction_and_set_zaid() -> None:
@@ -275,12 +274,13 @@ def test_material_set_fraction_and_set_zaid() -> None:
     assert mat.entries[1] == ("8017.31c", 0.333)
 
 
-def test_transform_set_coeffs() -> None:
+def test_transform_set_values() -> None:
     model = migjorn.parse(MODEL)
     tr = model.transform(1)
     assert tr is not None
-    tr.coeffs = [1.0, 2.0, 3.0]
-    assert tr.coeffs == [1.0, 2.0, 3.0]
+    tr.values = [1.0, 2.0, 3.0]
+    assert tr.values == [1.0, 2.0, 3.0]
+    assert tr.affine.translation == (1.0, 2.0, 3.0)
 
 
 def test_add_transform_appends_and_is_visible() -> None:
@@ -335,10 +335,13 @@ def test_cell_param_lifecycle_through_bindings() -> None:
     model = migjorn.parse(MODEL)
     cell = model.cell(3)
     assert cell is not None
-    assert cell.set_param("imp:n", "2") is True
+    cell.set_param("imp:n", 2)
     assert cell.param("imp:n").value == "2"  # type: ignore
-    assert cell.set_param("nope", "1") is False
+    cell.set_param("tmp", 2.5e-8)  # absent: added
+    assert cell.param("tmp").value == "2.5e-8"  # type: ignore
     cell.add_param("vol=7")
+    with pytest.raises(ValueError, match="already has `vol`"):
+        cell.add_param("vol=8")
     assert cell.param("vol").value == "7"  # type: ignore
     assert cell.remove_param("vol") is True
     assert cell.param("vol") is None
@@ -389,7 +392,7 @@ def test_handle_str_is_the_card_text_and_repr_shows_the_id() -> None:
 def test_removed_handle_repr_is_safe_but_str_still_raises() -> None:
     model = migjorn.parse(MODEL)
     cell = model.cell(1)
-    model.remove_cell(1)
+    model.cell(1).remove()
     assert repr(cell) == "Cell(<removed>)"
     with pytest.raises(ValueError, match="removed"):
         str(cell)
@@ -423,3 +426,246 @@ def test_from_file_and_save_round_trip(tmp_path) -> None:
 def test_from_file_missing_path_raises_ioerror(tmp_path) -> None:
     with pytest.raises(OSError):
         migjorn.Model.from_file(str(tmp_path / "does_not_exist.mcnp"))
+
+
+# --- typed values: fills, transforms, value lists, keyword cards ---------------
+
+
+def test_fill_reads_and_writes_typed_values() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n2 0 -1 u=1 lat=1 fill=0:1 0:0 0:0 4 (2) -7\n\n1 SO 5\n\n"
+    )
+    cell = model.cell(1)
+    assert cell.fill is None
+    cell.fill = migjorn.Fill(
+        3, migjorn.TransformSpec.inline([0, 0, 5, 30, 60, 90], degrees=True)
+    )
+    assert "*fill=3 (0 0 5 30 60 90)" in cell.text
+    assert cell.fill == migjorn.Fill(
+        3, migjorn.TransformSpec.inline([0, 0, 5, 30, 60, 90], True)
+    )
+    assert cell.fill.transform.degrees
+    cell.fill = migjorn.Fill(4, migjorn.TransformSpec(30))
+    assert "fill=4 (30)" in cell.text and "*" not in cell.text
+    cell.fill = None
+    assert cell.param("fill") is None
+
+    array = model.cell(2).fill
+    assert array.is_array and array.universe is None
+    assert array.ranges == ((0, 1), (0, 0), (0, 0))
+    assert array.entries == [(4, migjorn.TransformSpec(2)), (-7, None)]
+    assert array.universes == [4, -7]
+
+
+def test_trcl_resolves_to_an_affine_transform() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 trcl=2 imp:n=1\n\n1 SO 5\n\ntr2 1 2 3 0 1 0 -1 0 0 0 0 1\n"
+    )
+    spec = model.cell(1).trcl
+    assert spec == migjorn.TransformSpec(2) and spec.number == 2 and spec.values is None
+    affine = spec.affine(model)
+    assert affine.translation == (1.0, 2.0, 3.0)
+    assert affine.apply((1.0, 0.0, 0.0)) == (1.0, 3.0, 3.0)
+    assert affine.inverse().apply(affine.apply((0.5, -1.0, 2.0))) == pytest.approx(
+        (0.5, -1.0, 2.0)
+    )
+    assert affine == model.transform(2).affine
+    model.cell(1).trcl = migjorn.TransformSpec.inline([0, 0, 9])
+    assert model.cell(1).trcl.affine(model).translation == (0.0, 0.0, 9.0)
+    with pytest.raises(migjorn.ReadError, match="TR5"):
+        migjorn.TransformSpec(5).affine(model)
+
+
+def test_affine_follows_mcnp_conventions() -> None:
+    # m = -1: the displacement is the main origin in auxiliary coordinates
+    a = migjorn.Affine.from_mcnp([1, 2, 3, 0, 1, 0, -1, 0, 0, 0, 0, 1, -1])
+    assert a.apply((1.0, 2.0, 3.0)) == pytest.approx((0.0, 0.0, 0.0))
+    # one vector: MCNP completes the frame itself
+    b = migjorn.Affine.from_mcnp([0, 0, 0, 1, 0, 0])
+    assert b.rotation[2][1] == pytest.approx(0.0637922)
+    # a reflection is kept
+    assert migjorn.Affine.from_mcnp([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1]).is_reflection
+    assert migjorn.Affine.identity().then(a) == a
+    with pytest.raises(migjorn.ReadError):
+        migjorn.Affine.from_mcnp([0, 0, 0, 1])
+
+
+def test_value_lists_expand_shortcuts() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n\n1 s 0 2r 5\n\ne4 1 2i 4 1.5m 3i 300\nvol 1 2j 4\n"
+    )
+    assert model.surface(1).coeffs == [0.0, 0.0, 0.0, 5.0]
+    e4, vol = model.data_cards()
+    assert e4.mnemonic == "e" and e4.number == 4
+    assert e4.values == [1, 2, 3, 4, 6, 78, 152, 226, 300]  # as MCNP reads it
+    assert vol.values == [1.0, None, None, 4.0]
+    assert vol.words == ["1", "2j", "4"]
+    with pytest.raises(migjorn.ReadError, match="no value before"):
+        _ = migjorn.parse("t\n1 0 -1\n\n1 so 5\n\ne4 2r 1\n").data_cards()[0].values
+
+
+def test_keyword_cards() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nFMESH14:n geom=cyl IMESH 1 2r iints=2 3r out ij\n"
+    )
+    fmesh = model.data_cards()[0]
+    assert (fmesh.name, fmesh.mnemonic, fmesh.number, fmesh.particle) == (
+        "FMESH14",
+        "fmesh",
+        14,
+        "n",
+    )
+    entries = fmesh.keyword_entries(["geom", "imesh", "iints", "out"])
+    assert [e.keyword for e in entries] == ["geom", "imesh", "iints", "out"]
+    assert entries[0].words == ["cyl"]
+    assert entries[1].name == "IMESH" and entries[1].numbers == [1.0, 1.0, 1.0]
+    assert entries[2].text == "2 3r"
+    with pytest.raises(migjorn.ReadError, match="before any keyword"):
+        fmesh.keyword_entries(["imesh"])
+
+
+def test_material_keywords_and_read_files() -> None:
+    model = migjorn.parse(
+        "t\n1 1 -1 -1 imp:n=1\nread file=cells.i\n\n1 SO 5\n\nm1 1001.80c 1 NLIB=.80c\n"
+    )
+    mat = model.material(1)
+    assert mat.entries == [("1001.80c", 1.0)]
+    assert mat.keywords == {"nlib": ".80c"}
+    assert mat.well_formed
+    assert model.read_files() == ["cells.i"]
+    assert model.num_cells == 1
+
+
+def test_renumber_and_offset_by_kind() -> None:
+    model = migjorn.parse(MODEL)
+    model.offset("surfaces", 100)
+    assert model.surface(101) is not None
+    model.renumber("cell", {1: 11})
+    assert model.cell(11) is not None
+    with pytest.raises(ValueError, match="unknown id kind"):
+        model.renumber("cels", {})
+
+
+def test_renumber_follows_and_reports_data_card_references() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n2 0 1 imp:n=0\n\n1 SO 5\n\n"
+        "sdef cel=d1\nsi1 l 1 2\ncf4 1 2M\n"
+    )
+    assert model.renumber("cell", {1: 11, 2: 12}) == [
+        "cf4: `2M` among cell numbers stands for ids it does not write"
+    ]
+    assert "si1 l 11 12" in model.to_source()
+    assert model.offset("surface", 1) == []
+    model.cell(12).remove()
+    [problem] = model.validate()
+    assert str(problem) == "data card si1: references undefined cell 12"
+    assert (problem.kind, problem.id, problem.card) == ("cell", 12, "si1")
+
+
+def test_adding_a_cell_warns_about_per_cell_cards() -> None:
+    model = migjorn.parse("t\n1 0 -1\n\n1 SO 5\n\nimp:n 1\n")
+    with pytest.warns(UserWarning, match="no entry in imp, which"):
+        model.add_cell("2 0 1")
+    assert model.to_source().endswith("imp:n 1\n")  # left as it is
+
+
+def test_unreadable_values_raise_read_error() -> None:
+    model = migjorn.parse("t\n1 0 -1 u=1.5 imp:n=1\n\n1 SO 5\n\n")
+    with pytest.raises(migjorn.ReadError, match="not an integer"):
+        model.cell(1).universe  # noqa: B018 - accessing the getter is the point
+    assert issubclass(migjorn.ReadError, ValueError)
+
+
+def test_card_text_can_be_replaced_and_is_reindexed() -> None:
+    model = migjorn.parse(MODEL)
+    cell = model.cell(1)
+    cell.text = "7 0 -1 imp:n=1"
+    assert model.cell(1) is None
+    assert model.cell(7).is_void
+    assert cell.line == 2
+
+
+# --- Python protocols ----------------------------------------------------------
+
+
+def test_files_open_and_save_through_path_objects(tmp_path) -> None:
+    source = tmp_path / "in.i"
+    source.write_text(MODEL, encoding="utf-8")
+    model = migjorn.Model.from_file(source)
+    model.save(tmp_path / "out.i")
+    assert (tmp_path / "out.i").read_text(encoding="utf-8") == MODEL
+    with pytest.raises(FileNotFoundError):
+        migjorn.Model.from_file(tmp_path / "missing.i")
+
+
+def test_copies_are_independent() -> None:
+    import copy
+    import pickle
+
+    model = migjorn.parse(MODEL)
+    for other in (
+        model.copy(),
+        copy.copy(model),
+        copy.deepcopy(model),
+        pickle.loads(pickle.dumps(model)),
+    ):
+        assert other.to_source() == MODEL
+        other.cell(1).material = 2
+        assert model.cell(1).material == 1
+
+
+def test_handles_compare_by_card() -> None:
+    model = migjorn.parse(MODEL)
+    assert model.cell(1) == model.cell(1)
+    assert model.cell(1) != model.cell(2)
+    assert model.cell(1) in model.cells()
+    assert len({model.cell(1), model.cell(1), model.cell(2)}) == 2
+    assert model.material(1) != model.data_cards()[0]  # different handle kinds
+    assert migjorn.parse(MODEL).cell(1) != model.cell(1)  # different models
+    assert model.data_card("m1") == model.data_cards()[0]
+
+
+def test_assigning_an_id_points_at_the_two_ways_to_change_one() -> None:
+    model = migjorn.parse(MODEL)
+    with pytest.raises(AttributeError, match=r'renumber\("cell"'):
+        model.cell(1).id = 5  # type: ignore[misc]
+    with pytest.raises(AttributeError, match=r"surface\.set_id\(new\)"):
+        model.surface(1).id = 5  # type: ignore[misc]
+    assert model.cell(1) is not None
+
+
+def test_values_are_written_from_str_int_or_float() -> None:
+    model = migjorn.parse(MODEL)
+    cell = model.cell(1)
+    cell.set_param("vol", 2)
+    cell.set_param("tmp", 1.5)
+    cell.set_param("imp:n", "3")
+    assert [p.value for p in cell.params][-2:] == ["2", "1.5"]
+    with pytest.raises(TypeError, match="not a bool"):
+        cell.set_param("vol", True)
+    with pytest.raises(TypeError, match="not list"):
+        cell.set_param("vol", [1])
+
+
+def test_validate_returns_typed_problems() -> None:
+    model = migjorn.parse("t\n1 9 -1.0 -99 imp:n=1\n\n1 3 SO 5\n\nm1 1001 1\nf4:n 7\n")
+    problems = {(p.kind, p.id): p for p in model.validate()}
+    assert problems[("material", 9)].cell == 1
+    assert problems[("surface", 99)].cell == 1
+    assert problems[("transform", 3)].surface == 1
+    assert problems[("cell", 7)].card == "f4"
+    assert str(problems[("surface", 99)]) == "cell 1: references undefined surface 99"
+
+
+def test_geometry_expr_mirrors_the_rust_tree() -> None:
+    model = migjorn.parse("t\n1 0 -1 (2:-470.3) #4 imp:n=1\n\n1 so 5\n\n")
+    expr = model.cell(1).geometry_expr
+    assert expr.kind == "and"
+    a, b, c = expr.operands
+    assert (a.kind, a.surface) == ("surface", -1)
+    assert b.kind == "or" and [o.surface for o in b.operands] == [2, -470]
+    assert b.operands[1].facet == 3
+    assert (c.kind, c.cell) == ("complement", 4)
+    assert str(expr) == "-1 (2:-470.3) #4"
+    with pytest.raises(migjorn.ReadError):
+        _ = migjorn.parse("t\n1 0 -1 ( imp:n=1\n\n1 so 5\n\n").cell(1).geometry_expr

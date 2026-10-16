@@ -10,7 +10,7 @@ use std::ops::Range;
 use crate::data::{self, DataHead};
 use crate::diagnostic::{Diagnostic, Pending, Severity};
 use crate::scan::byte_span;
-use crate::view::{CellView, DataCardView, MaterialView, SurfaceView, TransformView};
+use crate::view::{Cell, DataCard, Material, Surface, Transform};
 use crate::{cell, surface};
 
 /// id -> stable slot. Maintained incrementally by the edit methods, never
@@ -146,37 +146,42 @@ impl Model {
             .map(|c| c.slot())
     }
 
-    pub fn cells(&self) -> impl Iterator<Item = CellView<'_>> + '_ {
+    /// Every cell card, in file order.
+    pub fn cells(&self) -> impl Iterator<Item = Cell<'_>> + '_ {
         self.cst
             .cards()
-            .filter(|c| c.kind() == CardKind::Cell)
-            .map(move |c| CellView::new(self, c.slot()))
+            .filter(|c| c.kind() == CardKind::Cell && !is_read_card(c))
+            .map(move |c| Cell::new(self, c.slot()))
     }
 
-    pub fn surfaces(&self) -> impl Iterator<Item = SurfaceView<'_>> + '_ {
+    /// Every surface card, in file order.
+    pub fn surfaces(&self) -> impl Iterator<Item = Surface<'_>> + '_ {
         self.cst
             .cards()
-            .filter(|c| c.kind() == CardKind::Surface)
-            .map(move |c| SurfaceView::new(self, c.slot()))
+            .filter(|c| c.kind() == CardKind::Surface && !is_read_card(c))
+            .map(move |c| Surface::new(self, c.slot()))
     }
 
-    pub fn materials(&self) -> impl Iterator<Item = MaterialView<'_>> + '_ {
+    /// Every `Mn` card, in file order.
+    pub fn materials(&self) -> impl Iterator<Item = Material<'_>> + '_ {
         self.data_heads()
             .filter(|(_, h)| data::material_id(h).is_some())
-            .map(move |(slot, _)| MaterialView::new(self, slot))
+            .map(move |(slot, _)| Material::new(self, slot))
     }
 
-    pub fn transforms(&self) -> impl Iterator<Item = TransformView<'_>> + '_ {
+    /// Every `TRn` / `*TRn` card, in file order.
+    pub fn transforms(&self) -> impl Iterator<Item = Transform<'_>> + '_ {
         self.data_heads()
             .filter(|(_, h)| data::transform_id(h).is_some())
-            .map(move |(slot, _)| TransformView::new(self, slot))
+            .map(move |(slot, _)| Transform::new(self, slot))
     }
 
-    pub fn data_cards(&self) -> impl Iterator<Item = DataCardView<'_>> + '_ {
+    /// Every data card, in file order: `Mn` and `TRn` cards included.
+    pub fn data_cards(&self) -> impl Iterator<Item = DataCard<'_>> + '_ {
         self.cst
             .cards()
             .filter(|c| c.kind() == CardKind::Data)
-            .map(move |c| DataCardView::new(self, c.slot()))
+            .map(move |c| DataCard::new(self, c.slot()))
     }
 
     fn data_heads(&self) -> impl Iterator<Item = (u32, DataHead)> + '_ {
@@ -186,47 +191,26 @@ impl Model {
             .filter_map(|c| data::head(c).map(|h| (c.slot(), h)))
     }
 
-    pub fn num_cells(&self) -> usize {
-        self.cst
-            .cards()
-            .filter(|c| c.kind() == CardKind::Cell)
-            .count()
-    }
-
-    pub fn num_surfaces(&self) -> usize {
-        self.cst
-            .cards()
-            .filter(|c| c.kind() == CardKind::Surface)
-            .count()
-    }
-
-    pub fn num_materials(&self) -> usize {
-        self.materials().count()
-    }
-
-    pub fn num_transforms(&self) -> usize {
-        self.transforms().count()
-    }
-
-    /// O(1) lookup through the maintained id index.
-    pub fn cell(&self, id: i64) -> Option<CellView<'_>> {
+    /// The cell with this id: an O(1) lookup through the id index, which
+    /// every edit keeps current. With a duplicate id, the first definition.
+    pub fn cell(&self, id: i64) -> Option<Cell<'_>> {
         let slot = *self.cell_index.get(&id)?;
-        self.cst.card(slot).map(|_| CellView::new(self, slot))
+        self.cst.card(slot).map(|_| Cell::new(self, slot))
     }
 
-    pub fn surface(&self, id: i64) -> Option<SurfaceView<'_>> {
+    pub fn surface(&self, id: i64) -> Option<Surface<'_>> {
         let slot = *self.surface_index.get(&id)?;
-        self.cst.card(slot).map(|_| SurfaceView::new(self, slot))
+        self.cst.card(slot).map(|_| Surface::new(self, slot))
     }
 
-    pub fn material(&self, id: i64) -> Option<MaterialView<'_>> {
+    pub fn material(&self, id: i64) -> Option<Material<'_>> {
         let slot = *self.material_index.get(&id)?;
-        self.cst.card(slot).map(|_| MaterialView::new(self, slot))
+        self.cst.card(slot).map(|_| Material::new(self, slot))
     }
 
-    pub fn transform(&self, id: i64) -> Option<TransformView<'_>> {
+    pub fn transform(&self, id: i64) -> Option<Transform<'_>> {
         let slot = *self.transform_index.get(&id)?;
-        self.cst.card(slot).map(|_| TransformView::new(self, slot))
+        self.cst.card(slot).map(|_| Transform::new(self, slot))
     }
 
     pub(crate) fn card(&self, slot: u32) -> Option<&Card> {
@@ -235,46 +219,42 @@ impl Model {
 
     // --- views by stable slot (the anchor a live handle stores) --------------
 
-    /// A cell view for a stable slot, or `None` if that slot was removed or is
-    /// not a cell. This is how a language binding resolves a live handle each use.
-    pub fn cell_at(&self, slot: u32) -> Option<CellView<'_>> {
-        self.kind_at(slot, CardKind::Cell)
-            .map(|_| CellView::new(self, slot))
+    /// The cell at a stable slot, or `None` if that slot was removed or is
+    /// not a cell. A slot survives every edit but the card's own removal, so
+    /// it is what to keep to come back to a card.
+    pub fn cell_at(&self, slot: u32) -> Option<Cell<'_>> {
+        let card = self.cst.card(slot)?;
+        (card.kind() == CardKind::Cell && !is_read_card(card)).then(|| Cell::new(self, slot))
     }
 
-    pub fn surface_at(&self, slot: u32) -> Option<SurfaceView<'_>> {
-        self.kind_at(slot, CardKind::Surface)
-            .map(|_| SurfaceView::new(self, slot))
+    pub fn surface_at(&self, slot: u32) -> Option<Surface<'_>> {
+        let card = self.cst.card(slot)?;
+        (card.kind() == CardKind::Surface && !is_read_card(card)).then(|| Surface::new(self, slot))
     }
 
-    /// A material view for a slot: the slot must be a live `Mn` data card.
-    pub fn material_at(&self, slot: u32) -> Option<MaterialView<'_>> {
+    /// The `Mn` card at a slot.
+    pub fn material_at(&self, slot: u32) -> Option<Material<'_>> {
         let card = self.cst.card(slot)?;
         (card.kind() == CardKind::Data
             && data::head(card)
                 .and_then(|h| data::material_id(&h))
                 .is_some())
-        .then(|| MaterialView::new(self, slot))
+        .then(|| Material::new(self, slot))
     }
 
-    pub fn transform_at(&self, slot: u32) -> Option<TransformView<'_>> {
+    /// The `TRn` card at a slot.
+    pub fn transform_at(&self, slot: u32) -> Option<Transform<'_>> {
         let card = self.cst.card(slot)?;
         (card.kind() == CardKind::Data
             && data::head(card)
                 .and_then(|h| data::transform_id(&h))
                 .is_some())
-        .then(|| TransformView::new(self, slot))
+        .then(|| Transform::new(self, slot))
     }
 
-    /// A generic data-card view for a slot — a superset of `material_at`/
-    /// `transform_at` (doesn't distinguish `Mn`/`TRn` from anything else).
-    pub fn data_card_at(&self, slot: u32) -> Option<DataCardView<'_>> {
-        self.kind_at(slot, CardKind::Data)
-            .map(|_| DataCardView::new(self, slot))
-    }
-
-    fn kind_at(&self, slot: u32, kind: CardKind) -> Option<()> {
-        (self.cst.card(slot)?.kind() == kind).then_some(())
+    /// The data card at a slot, of any kind (`Mn` and `TRn` included).
+    pub fn data_card_at(&self, slot: u32) -> Option<DataCard<'_>> {
+        (self.cst.card(slot)?.kind() == CardKind::Data).then(|| DataCard::new(self, slot))
     }
 
     // --- source locations ---------------------------------------------------
@@ -318,14 +298,14 @@ impl Model {
     // --- cell parameters outside cell cards -----------------------------------
 
     /// Data cards that set or change what the cell cards say, which the
-    /// [`CellView`] getters do not read: the cell-parameter data cards `IMP`,
+    /// [`Cell`] getters do not read: the cell-parameter data cards `IMP`,
     /// `U`, `FILL`, `TRCL` and `LAT` (starred or not), a vertical-format
     /// card (`#` in the first columns) with one of them as a column, and
     /// `READ` cards (which may bring in any of these).
     ///
-    /// In a model with any of these, `CellView::importance`, `universe`,
-    /// `fill_spec`, `trcl` and `lattice` may not be what MCNP uses.
-    pub fn cell_data_cards(&self) -> impl Iterator<Item = DataCardView<'_>> + '_ {
+    /// In a model with any of these, `Cell::importance`, `universe`,
+    /// `fill`, `trcl` and `lattice` may not be what MCNP uses.
+    pub fn cell_parameter_cards(&self) -> impl Iterator<Item = DataCard<'_>> + '_ {
         self.cst
             .cards()
             .filter(|c| c.kind() == CardKind::Data)
@@ -335,7 +315,98 @@ impl Model {
                 }
                 None => vertical_names_cell_param(c),
             })
-            .map(move |c| DataCardView::new(self, c.slot()))
+            .map(move |c| DataCard::new(self, c.slot()))
+    }
+
+    /// The first data card with this name, case ignored: `"sdef"`, `"f4"`,
+    /// `"fmesh14"`, `"m1"`. A `:particle` in `name` must match too
+    /// (`"imp:n"`); without one, any particle does. A leading `*` is
+    /// ignored. A walk over the data block.
+    ///
+    /// ```
+    /// let model = migjorn::parse("t\n1 0 -1 imp:n=1\n\n1 so 5\n\nf4:n 1\nnps 100\n");
+    /// assert_eq!(model.data_card("NPS").unwrap().values().text(), "100");
+    /// assert_eq!(model.data_card("f4:n").unwrap().name(), Some("f4"));
+    /// assert!(model.data_card("f4:p").is_none());
+    /// ```
+    pub fn data_card(&self, name: &str) -> Option<DataCard<'_>> {
+        let name = name.trim().trim_start_matches('*');
+        let (name, particle) = match name.split_once(':') {
+            Some((n, p)) => (n, Some(p)),
+            None => (name, None),
+        };
+        self.data_block_cards()
+            .find(|&(_, c)| {
+                data::head(c).is_some_and(|h| {
+                    c.token_text(h.name_tok).eq_ignore_ascii_case(name)
+                        && particle.is_none_or(|p| {
+                            h.particle_tok
+                                .is_some_and(|t| c.token_text(t).eq_ignore_ascii_case(p))
+                        })
+                })
+            })
+            .map(|(slot, _)| DataCard::new(self, slot))
+    }
+
+    /// The data cards of the data block, with their slots, in file order.
+    fn data_block_cards(&self) -> impl Iterator<Item = (u32, &Card)> + '_ {
+        self.cst
+            .data_block()
+            .filter_map(move |i| self.cst.at(i))
+            .filter(|c| c.kind() == CardKind::Data)
+            .map(|c| (c.slot(), c))
+    }
+
+    /// The name of a data card that gives cell parameter `key` (`imp:n`,
+    /// `u`, `*fill`) for every cell, if any: an `IMP:n` card naming one of
+    /// `key`'s particles, a `U`/`FILL`/`TRCL`/`LAT` card, or a vertical-format
+    /// card with such a column (`#`). MCNP rejects a parameter given both on
+    /// a cell and on a data card ("data symbol ... is used more than once").
+    pub(crate) fn data_card_giving(&self, key: &str) -> Option<String> {
+        let key = key.trim().trim_start_matches('*').to_ascii_lowercase();
+        let (base, particles) = match key.split_once(':') {
+            Some((b, p)) => (b.to_owned(), Some(p.to_owned())),
+            None => (key.clone(), None),
+        };
+        if !is_cell_param(&base) {
+            return None;
+        }
+        self.data_block_cards()
+            .find_map(|(_, c)| match data::head(c) {
+                Some(h) => {
+                    let same_particle = || match (&particles, h.particle_tok) {
+                        (Some(ours), Some(t)) => ours
+                            .split(',')
+                            .any(|p| crate::param::names_particle(c.token_text(t), p)),
+                        _ => true,
+                    };
+                    (h.number.is_none() && h.mnemonic == base && same_particle()).then(|| {
+                        let name = c.token_text(h.name_tok);
+                        match h.particle_tok {
+                            Some(t) => format!("{name}:{}", c.token_text(t)),
+                            None => name.to_owned(),
+                        }
+                    })
+                }
+                None => vertical_column(c, |col| col == base).then(|| "#".to_owned()),
+            })
+    }
+
+    // --- READ cards -------------------------------------------------------
+
+    /// The `READ FILE=` cards, in file order, with the file each names as
+    /// written. MCNP reads that file's cards in place of the `READ` card, in
+    /// any block; migjorn does not follow them, so cards defined there are not
+    /// in this model.
+    pub fn read_files(&self) -> Vec<ReadFile> {
+        self.cst
+            .cards()
+            .filter(|c| c.kind().is_content() && is_read_card(c))
+            .map(|c| ReadFile {
+                slot: c.slot(),
+                path: read_file_path(c),
+            })
+            .collect()
     }
 
     // --- index construction -------------------------------------------------
@@ -429,6 +500,46 @@ impl Model {
     }
 }
 
+/// A `READ` card and the file it names: see [`Model::read_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFile {
+    pub slot: u32,
+    /// The `FILE=` value as written; empty if the card has none.
+    pub path: String,
+}
+
+/// Whether a content card is a `READ` card (allowed in any block).
+pub(crate) fn is_read_card(card: &Card) -> bool {
+    match crate::scan::sig(card, 0) {
+        Some(i) => {
+            card.tokens()[i].kind == SyntaxKind::Ident
+                && card.token_text(i).eq_ignore_ascii_case("read")
+        }
+        None => false,
+    }
+}
+
+/// The `FILE=` value of a `READ` card: the text after `=` up to whitespace,
+/// so a path the lexer splits (`../x.i`) comes back whole.
+fn read_file_path(card: &Card) -> String {
+    let toks = card.tokens();
+    for i in 0..toks.len() {
+        if toks[i].kind == SyntaxKind::Ident && card.token_text(i).eq_ignore_ascii_case("file") {
+            let Some(eq) = crate::scan::next(card, i).filter(|&j| toks[j].kind == SyntaxKind::Eq)
+            else {
+                continue;
+            };
+            let Some(v) = crate::scan::next(card, eq) else {
+                break;
+            };
+            let rest = &card.text()[toks[v].start as usize..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            return rest[..end].to_owned();
+        }
+    }
+    String::new()
+}
+
 /// The line of every card, by slot; see [`Model::card_lines`].
 #[derive(Debug, Clone)]
 pub struct CardLines {
@@ -448,14 +559,20 @@ impl CardLines {
 }
 
 /// A cell parameter that can also be given on a data card, and that the
-/// `CellView` getters read from the cell card only.
-fn is_cell_param(mnemonic: &str) -> bool {
+/// `Cell` getters read from the cell card only.
+pub(crate) fn is_cell_param(mnemonic: &str) -> bool {
     matches!(mnemonic, "imp" | "u" | "fill" | "trcl" | "lat")
 }
 
 /// A vertical-format data card (`#  imp:n  u …`, then one row per cell) with
 /// a cell parameter among its column names.
 fn vertical_names_cell_param(card: &Card) -> bool {
+    vertical_column(card, is_cell_param)
+}
+
+/// Whether `card` is a vertical-format data card with a column whose name
+/// (lowercased, `*` dropped) satisfies `pred`.
+fn vertical_column(card: &Card, pred: impl Fn(&str) -> bool) -> bool {
     let Some(first) = crate::scan::sig(card, 0) else {
         return false;
     };
@@ -466,7 +583,7 @@ fn vertical_names_cell_param(card: &Card) -> bool {
     (first + 1..card.tokens().len()).any(|i| {
         card.tokens()[i].kind == SyntaxKind::Ident
             && crate::scan::prev(card, i).is_none_or(|j| card.tokens()[j].kind != SyntaxKind::Colon)
-            && is_cell_param(
+            && pred(
                 &card
                     .token_text(i)
                     .trim_start_matches('*')
@@ -552,6 +669,10 @@ fn inspect(
     mut issue: impl FnMut(Range<usize>, Severity, String),
 ) -> Option<(Kind, i64)> {
     let whole = 0..card.len_bytes();
+    // A file name may hold characters no token starts with (`../x.i`).
+    if matches!(card.kind(), CardKind::Cell | CardKind::Surface) && is_read_card(card) {
+        return None;
+    }
     // The flag is set at lex time, so the overwhelmingly common case costs one
     // predictable branch rather than a walk over the card's tokens.
     if card.has_unknown() {
@@ -676,8 +797,8 @@ mod tests {
     #[test]
     fn from_data_cards_lands_everything_in_the_data_block() {
         let m = Model::from_data_cards("sdef pos=0 0 0\nm1 1001 1\n");
-        assert_eq!(m.num_cells(), 0);
-        assert_eq!(m.num_surfaces(), 0);
+        assert_eq!(m.cells().count(), 0);
+        assert_eq!(m.surfaces().count(), 0);
         assert!(m.material(1).is_some());
         assert!(m.data_cards().any(|d| d.text().starts_with("sdef")));
         assert!(m.validate().is_empty());

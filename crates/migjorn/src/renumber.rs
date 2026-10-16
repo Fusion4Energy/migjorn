@@ -17,8 +17,10 @@ use migjorn_syntax::{Card, CardKind, SyntaxKind};
 use rayon::prelude::*;
 
 use crate::cell;
+use crate::compose::IdKind;
 use crate::data;
 use crate::model::{IdIndex, Model};
+use crate::refs;
 use crate::scan::{kind_at, sig, split_name};
 use crate::surface;
 
@@ -54,16 +56,28 @@ pub(crate) fn remap_surface_ref<F: Fn(i64) -> i64>(text: &str, map: &F) -> Optio
     }
 }
 
-/// [`remap_surface_ref`] for a tally bin, which may be glued to the start of a
-/// lattice index (`2[0`): only the part before the `[` is an id.
-fn remap_bin<F: Fn(i64) -> i64>(text: &str, map: &F) -> Option<CompactString> {
-    match text.split_once('[') {
-        Some((id, rest)) if !id.is_empty() => {
-            Some(format_compact!("{}[{rest}", remap_surface_ref(id, map)?))
-        }
-        Some(_) => None,
-        None => remap_surface_ref(text, map),
+/// Remap an id on a data card: a cell or surface may be glued to the start of
+/// a lattice index (`2[0`), of which only the part before the `[` is an id,
+/// and a surface may be a macrobody facet (`470.1`). Id `0` names nothing
+/// (void, no universe, no transform) and is left alone.
+fn remap_ref<F: Fn(i64) -> i64>(text: &str, kind: IdKind, map: &F) -> Option<CompactString> {
+    let (id, rest) = match text.split_once('[') {
+        Some((id, rest)) if !id.is_empty() => (id, Some(rest)),
+        Some(_) => return None,
+        None => (text, None),
+    };
+    let new = if kind == IdKind::Surface {
+        remap_surface_ref(id, map)?
+    } else {
+        remap_token(id, map)?
+    };
+    if crate::scan::parse_int(id) == Some(0) {
+        return None;
     }
+    Some(match rest {
+        Some(rest) => format_compact!("{new}[{rest}"),
+        None => new,
+    })
 }
 
 /// Remap the id baked into a data-card name token (`m1` -> `m501`, `TR3` -> `TR9`,
@@ -186,49 +200,50 @@ fn interpolate<F: Fn(i64) -> i64>(
     Some((tok, CompactString::from(text.join(" "))))
 }
 
-/// The bins of an `Fn` tally card: whether they are surfaces (`F1`/`F2`) or
-/// cells (`F4`/`F6`/`F7`/`F8`), and the token range holding them. Other tally
-/// types (`F5` detectors, ...) have no cell/surface bins.
-fn tally_bins(card: &Card) -> Option<(bool, std::ops::Range<usize>)> {
-    if card.kind() != CardKind::Data {
-        return None;
-    }
-    let h = data::head(card)?;
-    if h.mnemonic != "f" {
-        return None;
-    }
-    let surfaces = match h.number? % 10 {
-        1 | 2 => true,
-        4 | 6 | 7 | 8 => false,
-        _ => return None,
-    };
-    Some((surfaces, h.values_start..card.tokens().len()))
+/// A reference on a data card that [`Model::renumber`] could not follow and
+/// left as written, so it may now name the wrong thing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfollowed {
+    /// The card, as a stable slot.
+    pub slot: u32,
+    /// The card's name as written (`sdef`, `FM4`), or `#` for a row of a
+    /// vertical-format block.
+    pub card: String,
+    /// Byte range of the ids in the card's text.
+    pub span: std::ops::Range<usize>,
+    pub reason: String,
 }
 
-/// Bin ids of a tally card, as token indices: plain numbers outside `[...]`
-/// lattice indices, and not the `n` of a `nR`-style shortcut.
-fn tally_bin_tokens(card: &Card, range: std::ops::Range<usize>) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut brackets = false;
-    let mut i = range.start;
-    while let Some(k) = sig(card, i) {
-        if k >= range.end {
-            break;
-        }
-        i = k + 1;
-        let text = card.token_text(k);
-        // `2[0` is one word: the id, then the start of a lattice index.
-        if !brackets && card.tokens()[k].kind == SyntaxKind::Number {
-            out.push(k);
-        }
-        if text.contains('[') {
-            brackets = true;
-        }
-        if text.contains(']') {
-            brackets = false;
-        }
+impl std::fmt::Display for Unfollowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.card, self.reason)
     }
-    out
+}
+
+/// Edits renumbering the ids of `kind` on a data card through `map`: each
+/// id, and each `nI` among them whose implied ids the map does not keep
+/// evenly spaced.
+fn data_edits<F: Fn(i64) -> i64>(
+    card: &Card,
+    kind: IdKind,
+    ctx: &refs::Context,
+    map: &F,
+) -> Vec<(usize, CompactString)> {
+    let found = refs::card_refs(card, ctx);
+    let mut edits = Vec::new();
+    for r in found.refs.iter().filter(|r| r.kind == kind) {
+        let text = card.token_text(r.tok);
+        let new = if r.in_name {
+            remap_name(text, map)
+        } else {
+            remap_ref(text, kind, map)
+        };
+        push_if_changed(&mut edits, card, r.tok, new);
+    }
+    for run in found.runs.into_iter().filter(|r| r.kind == kind) {
+        edits.extend(interpolation_edits(card, run.range, run.skip_parens, map));
+    }
+    edits
 }
 
 /// Which definition index a renumber rebuilds.
@@ -241,12 +256,85 @@ enum Family {
 }
 
 impl Model {
+    /// Renumber one family of ids through `map` (old id -> new id): every
+    /// definition **and** every reference to it, together, in one parallel
+    /// pass over the cards it can touch.
+    ///
+    /// - [`IdKind::Cell`]: cell ids, `#n` complements, `LIKE n` bases, the
+    ///   cell bins of `F4`/`F6`/`F7`/`F8` tallies, `CFn`, `FUn` after
+    ///   `FTn ICD`, `SDEF CEL=` / `CCC=` and the source distributions they
+    ///   name (cell paths included), `SSR CEL=`, `SSW`, `PTRAC CELL=`,
+    ///   `PERTn CELL=`, `WWG`, `HISTP` and the rows of a vertical-format block.
+    /// - [`IdKind::Surface`]: surface ids (a `+` white prefix kept), geometry
+    ///   references (sense kept, `#( … )` regions included, facets kept), the
+    ///   surface bins of `F1`/`F2` tallies, `SFn`, `FSn`, `SDEF SUR=` and its
+    ///   distributions, `SSR OLD=` / `NEW=`, `SSW` and `PTRAC SURFACE=`.
+    /// - [`IdKind::Material`]: `Mn` cards, the `MTn`/`MXn` cards naming them,
+    ///   cell material fields (void `0` is left alone), `FMn` multiplier and
+    ///   attenuator materials and `PERTn MAT=`.
+    /// - [`IdKind::Transform`]: `TRn` cards, surface transform fields (a
+    ///   periodic `-` kept), `TRCL=n` and `FILL=u (n)` groups, the `TRCL` and
+    ///   `FILL` data cards, `FMESHn TR=`, `SDEF TR=` and its distributions
+    ///   and `SSR TR=`.
+    /// - [`IdKind::Universe`]: `U=`, single `FILL=` and every universe of a
+    ///   lattice `FILL=` array (its shortcuts left alone), the `U` and `FILL`
+    ///   data cards (vertical format included).
+    /// - [`IdKind::Tally`]: the number of every tally-family card (`Fn`,
+    ///   `FMESHn`, `FCn`, `En`, `Tn`, `FMn`, ...), `PTRAC TALLY=`, `WWG` and
+    ///   `TALNP`.
+    ///
+    /// Ids the map leaves unchanged are not touched, so a map built from a
+    /// table can return its input for ids it does not list. Shifting every id
+    /// is `model.renumber(kind, |id| id + delta)`.
+    ///
+    /// Returns the references of this kind that could not be followed and
+    /// were left as written: ids implied by an `xM` or `nLOG` shortcut, a
+    /// `T` source distribution, a keyword card that cannot be split, a
+    /// vertical-format row whose columns cannot be told apart. Empty means
+    /// every reference moved.
+    pub fn renumber<F: Fn(i64) -> i64 + Sync>(&mut self, kind: IdKind, map: F) -> Vec<Unfollowed> {
+        let unfollowed = self.unfollowed(kind);
+        match kind {
+            IdKind::Cell => self.renumber_cells(map),
+            IdKind::Surface => self.renumber_surfaces(map),
+            IdKind::Material => self.renumber_materials(map),
+            IdKind::Transform => self.renumber_transforms(map),
+            IdKind::Universe => self.renumber_universes(map),
+            IdKind::Tally => self.renumber_tallies(map),
+        }
+        unfollowed
+    }
+
+    /// The references of `kind` on data cards that a renumber cannot follow,
+    /// in file order.
+    pub(crate) fn unfollowed(&self, kind: IdKind) -> Vec<Unfollowed> {
+        let ctx = refs::Context::new(&self.cst);
+        let mut out = Vec::new();
+        for card in self.cst.cards() {
+            if card.kind() != CardKind::Data {
+                continue;
+            }
+            for u in refs::card_refs(card, &ctx).unfollowed {
+                if u.kind == kind {
+                    out.push(Unfollowed {
+                        slot: card.slot(),
+                        card: refs::card_name(card),
+                        span: crate::scan::byte_span(card, u.range),
+                        reason: u.reason,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     // --- surfaces -----------------------------------------------------------
 
     /// Renumber surfaces: every surface definition (keeping a `+` white prefix)
     /// and every surface reference in cell geometry (keeping its sense, including
     /// the surfaces inside a `#( ... )` region complement).
-    pub fn renumber_surfaces<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+    pub(crate) fn renumber_surfaces<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
         self.renumber_pass(Some(Family::Surface), |card| match card.kind() {
             CardKind::Surface => {
                 let mut e = Vec::new();
@@ -285,40 +373,20 @@ impl Model {
                 }
                 e
             }
-            CardKind::Data => {
-                let mut e = Vec::new();
-                if let Some((true, range)) = tally_bins(card) {
-                    for tok in tally_bin_tokens(card, range.clone()) {
-                        let new = remap_bin(card.token_text(tok), &map);
-                        push_if_changed(&mut e, card, tok, new);
-                    }
-                    e.extend(interpolation_edits(card, range, false, &map));
-                }
-                e
-            }
+            CardKind::Data => data_edits(card, IdKind::Surface, &ctx, &map),
             _ => Vec::new(),
         });
-    }
-
-    /// Shift every surface id by `delta`, definitions and references together.
-    pub fn offset_surfaces(&mut self, delta: i64) {
-        self.renumber_surfaces(|i| i + delta);
     }
 
     // --- cells --------------------------------------------------------------
 
     /// Renumber cells: every cell definition, every `#n` cell complement, and
     /// every `LIKE n` base reference.
-    pub fn renumber_cells<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+    pub(crate) fn renumber_cells<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
         self.renumber_pass(Some(Family::Cell), |card| {
-            if let Some((false, range)) = tally_bins(card) {
-                let mut edits = Vec::new();
-                for tok in tally_bin_tokens(card, range.clone()) {
-                    let new = remap_bin(card.token_text(tok), &map);
-                    push_if_changed(&mut edits, card, tok, new);
-                }
-                edits.extend(interpolation_edits(card, range, false, &map));
-                return edits;
+            if card.kind() == CardKind::Data {
+                return data_edits(card, IdKind::Cell, &ctx, &map);
             }
             if card.kind() != CardKind::Cell {
                 return Vec::new();
@@ -369,26 +437,16 @@ impl Model {
         });
     }
 
-    pub fn offset_cells(&mut self, delta: i64) {
-        self.renumber_cells(|i| i + delta);
-    }
-
     // --- materials ----------------------------------------------------------
 
     /// Renumber materials: `Mn` definitions, the `MTn`/`MXn` cards that reference
     /// a material, and every cell's material field (void `0` is left alone).
-    pub fn renumber_materials<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+    pub(crate) fn renumber_materials<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
         self.renumber_pass(Some(Family::Material), |card| {
             let mut edits = Vec::new();
             match card.kind() {
-                CardKind::Data => {
-                    if let Some(h) = data::head(card) {
-                        if matches!(h.mnemonic.as_str(), "m" | "mt" | "mx") {
-                            let new = remap_name(card.token_text(h.name_tok), &map);
-                            push_if_changed(&mut edits, card, h.name_tok, new);
-                        }
-                    }
-                }
+                CardKind::Data => edits = data_edits(card, IdKind::Material, &ctx, &map),
                 CardKind::Cell => {
                     let l = cell::layout(card);
                     if let (Some(tok), Some(mat)) = (l.material_tok, l.material) {
@@ -408,18 +466,12 @@ impl Model {
 
     /// Renumber transforms: `TRn`/`*TRn` definitions and every surface transform
     /// field (keeping a `-` periodic sign).
-    pub fn renumber_transforms<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+    pub(crate) fn renumber_transforms<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
         self.renumber_pass(Some(Family::Transform), |card| {
             let mut edits = Vec::new();
             match card.kind() {
-                CardKind::Data => {
-                    if let Some(h) = data::head(card) {
-                        if h.mnemonic == "tr" {
-                            let new = remap_name(card.token_text(h.name_tok), &map);
-                            push_if_changed(&mut edits, card, h.name_tok, new);
-                        }
-                    }
-                }
+                CardKind::Data => edits = data_edits(card, IdKind::Transform, &ctx, &map),
                 CardKind::Surface => {
                     if let Some(tok) = surface::layout(card).transform_tok {
                         let new = remap_token(card.token_text(tok), &map);
@@ -449,8 +501,12 @@ impl Model {
     /// (keeping any following `(transform)` group) and every universe entry of a
     /// lattice `fill=` array (`fill=0:2 0:1 0:0 5 6 7`). Array shortcuts
     /// (`3R`, `2J`, ...) and `(transform)` groups are left alone.
-    pub fn renumber_universes<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+    pub(crate) fn renumber_universes<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
         self.renumber_pass(None, |card| {
+            if card.kind() == CardKind::Data {
+                return data_edits(card, IdKind::Universe, &ctx, &map);
+            }
             if card.kind() != CardKind::Cell {
                 return Vec::new();
             }
@@ -483,32 +539,13 @@ impl Model {
         });
     }
 
-    /// Renumber tallies: the trailing id of every tally-family card (`Fn`, `FCn`,
-    /// `FMn`, `En`, `Tn`, `Cn`, `SDn`, ...). Only cards whose number is actually
-    /// remapped are touched, so the generous mnemonic set cannot disturb an
-    /// unrelated card.
-    ///
-    /// This does **not** touch the cell/surface *bins* inside those cards; that is
-    /// the job of [`Model::renumber_cells`] / [`Model::renumber_surfaces`], which
-    /// rewrite the bins of `F1`/`F2` (surfaces, facets included) and
-    /// `F4`/`F6`/`F7`/`F8` (cells) cards.
-    pub fn renumber_tallies<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
-        const TALLY: &[&str] = &[
-            "f", "fc", "fm", "fs", "fq", "fu", "ft", "fic", "fip", "fir", "e", "t", "c", "sd",
-            "de", "df", "em", "tm", "cm",
-        ];
-        self.renumber_pass(None, |card| {
-            let mut edits = Vec::new();
-            if card.kind() == CardKind::Data {
-                if let Some(h) = data::head(card) {
-                    if TALLY.contains(&h.mnemonic.as_str()) {
-                        let new = remap_name(card.token_text(h.name_tok), &map);
-                        push_if_changed(&mut edits, card, h.name_tok, new);
-                    }
-                }
-            }
-            edits
-        });
+    /// Renumber tallies: the trailing id of every tally-family card (`Fn`,
+    /// `FMESHn`, `FCn`, `FMn`, `En`, `Tn`, `CFn`, `SDn`, ...) and the tallies
+    /// named by `PTRAC TALLY=`, `WWG` and `TALNP`. The cell/surface *bins*
+    /// inside tally cards are the cell and surface renumbers' job.
+    pub(crate) fn renumber_tallies<F: Fn(i64) -> i64 + Sync>(&mut self, map: F) {
+        let ctx = refs::Context::new(&self.cst);
+        self.renumber_pass(None, |card| data_edits(card, IdKind::Tally, &ctx, &map));
     }
 
     // --- shared machinery ---------------------------------------------------
@@ -609,7 +646,7 @@ fn cheap_surface_id(card: &Card) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use crate::Model;
+    use crate::{IdKind, Model};
 
     const SRC: &str = "t\n1 1 -1.0 -1 imp:n=1\n2 0 1 imp:n=0\n\n1 SO 5\n\nm1 1001 1\n";
 
@@ -752,12 +789,12 @@ m1 1001 1\nf1:n 470.1 470.2 1\nf2:n,p (1 470.3) T\nf4:n 1<2[0 0 0] (1 2) 1 2I 7\
     }
 
     #[test]
-    fn offset_helpers_shift_everything() {
+    fn renumber_by_kind_shifts_everything() {
         let mut m = Model::parse(SRC);
-        m.offset_surfaces(1000);
+        m.renumber(IdKind::Surface, |i| i + 1000);
         assert!(m.to_source().contains("1001 SO 5"));
         assert!(m.to_source().contains("-1001 imp:n=1"));
-        m.offset_cells(50);
+        m.renumber(IdKind::Cell, |i| i + 50);
         assert!(m.cell(51).is_some());
         assert!(m.cell(52).is_some());
     }

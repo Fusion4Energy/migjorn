@@ -20,7 +20,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use migjorn::Model;
+use migjorn::{IdKind, Model};
 
 struct Row {
     op: String,
@@ -71,9 +71,8 @@ fn median(mut xs: Vec<Duration>) -> Duration {
 fn apply_scattered_edits(m: &mut Model, cell_ids: &[i64], k: usize) {
     let step = (cell_ids.len() / k).max(1);
     for (j, id) in cell_ids.iter().step_by(step).take(k).enumerate() {
-        if let Some(c) = m.cell(*id) {
-            let slot = c.slot();
-            let _ = m.set_cell_material(slot, 2 + (j % 3) as i64);
+        if let Some(mut c) = m.cell_mut(*id) {
+            let _ = c.set_material(2 + (j % 3) as i64);
         }
     }
 }
@@ -90,8 +89,8 @@ fn main() {
     let mb = src.len() as f64 / 1e6;
 
     let model = Model::parse(&src);
-    let num_cells = model.num_cells();
-    let num_surfaces = model.num_surfaces();
+    let num_cells = model.cells().count();
+    let num_surfaces = model.surfaces().count();
     println!(
         "input: {path}  ({mb:.1} MB, {num_cells} cells, {num_surfaces} surfaces, {} threads)",
         rayon::current_num_threads()
@@ -119,7 +118,7 @@ fn main() {
         let t = Instant::now();
         let m = Model::parse(&src);
         let d = t.elapsed();
-        black_box(m.num_cells());
+        black_box(m.cells().count());
         rows.push(row_s("parse", 1.0, secs(d)));
     }
 
@@ -153,7 +152,7 @@ fn main() {
                     let t = Instant::now();
                     m.add_cell(&text).unwrap();
                     let e = t.elapsed();
-                    black_box(m.num_cells());
+                    black_box(m.cells().count());
                     e
                 })
                 .collect(),
@@ -168,7 +167,7 @@ fn main() {
                 .map(|_| {
                     let mut m = Model::parse(&src);
                     let t = Instant::now();
-                    black_box(m.remove_cell(pivot_id));
+                    black_box(m.cell_mut(pivot_id).map(|c| c.remove()));
                     t.elapsed()
                 })
                 .collect(),
@@ -185,23 +184,21 @@ fn main() {
             let _ = m.add_cell(&format!("{id} 0 -1 imp:n=1"));
             black_box(m.cell(id).map(|c| c.is_void()));
             if i % 2 == 0 {
-                m.remove_cell(id);
+                m.cell_mut(id).map(|c| c.remove());
             }
-            if let Some(c) = m.cell(value_id) {
-                let slot = c.slot();
-                let _ = m.set_cell_material(slot, 2 + (i % 3));
+            if let Some(mut c) = m.cell_mut(value_id) {
+                let _ = c.set_material(2 + (i % 3));
             }
         }
         let d = t.elapsed();
-        black_box(m.num_cells());
+        black_box(m.cells().count());
         rows.push(row_s("1000-edit session", 1.0, secs(d)));
     }
 
     // 7. read after edit
     {
         let mut m = Model::parse(&src);
-        let slot = m.cell(value_id).unwrap().slot();
-        m.set_cell_material(slot, 3).unwrap();
+        m.cell_mut(value_id).unwrap().set_material(3).unwrap();
         let t = Instant::now();
         let v = m.cell(value_id).unwrap().material();
         let d = t.elapsed();
@@ -212,11 +209,11 @@ fn main() {
     // in-card value edit (per-op median over a tight loop)
     {
         let mut m = Model::parse(&src);
-        let slot = m.cell(value_id).unwrap().slot();
+        let mut cell = m.cell_mut(value_id).unwrap();
         let iters = 100_000u32;
         let t = Instant::now();
         for i in 0..iters as i64 {
-            let _ = m.set_cell_material(slot, 2 + (i % 3));
+            let _ = cell.set_material(2 + (i % 3));
         }
         let per = t.elapsed() / iters;
         rows.push(row_us("in-card value edit", 5.0, secs(per) * 1e6));
@@ -226,7 +223,7 @@ fn main() {
     {
         let mut m = Model::parse(&src);
         let t = Instant::now();
-        m.renumber_cells(|i| i + 1);
+        m.renumber(IdKind::Cell, |i| i + 1);
         let out = m.to_source();
         let d = t.elapsed();
         black_box(out.len());
@@ -237,7 +234,7 @@ fn main() {
     {
         let mut m = Model::parse(&src);
         let t = Instant::now();
-        m.renumber_surfaces(|i| i + 1);
+        m.renumber(IdKind::Surface, |i| i + 1);
         let out = m.to_source();
         let d = t.elapsed();
         black_box(out.len());

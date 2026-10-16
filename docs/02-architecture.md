@@ -144,7 +144,7 @@ parse-latency optimization to reach for only if a profile demands it.**
 
 ### Stable slots
 Each card carries a `slot: u32` that is unique for the model's lifetime and
-never reused. A live handle (Python `Cell`, Rust `CellView`) stores a slot, and
+never reused. A live handle (a Python `Cell`, a Rust `Cell` view or `CellMut`) stores a slot, and
 resolves it to a current index via `card_of_slot` on each use. Therefore an edit
 to card *A* never invalidates a handle to card *B* — the only way a handle goes
 bad is if *its own* card is removed, which is detected and raised cleanly. This
@@ -190,7 +190,7 @@ are cache-hot) and stored in padding the struct already had.
 - **renumber_* (whole model)**: iterate `cards` once, scan each cell/surface's
   tokens for definitions and references, and rewrite the matching tokens in each
   touched card's own buffer. Parallelizable (see below).
-- **read (typed projection)**: build a `CellView`/`SurfaceView` on demand from
+- **read (typed projection)**: build a `Cell`/`Surface` view on demand from
   the card's tokens — same projection logic as today, now over a card-local
   token slice. Reads are `&self`; writes are addressed by slot through `Model`,
   so two cells can be read at once without borrow conflicts.

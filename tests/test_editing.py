@@ -60,22 +60,22 @@ def test_add_cell_after_places_a_clone_next_to_its_source() -> None:
     source = m.cell(123)
     assert source is not None
     clone = m.add_cell(source.text, after=source.id)
-    clone.id = 1231
+    clone.set_id(1231)
     out = m.to_source()
     assert "123 1 -1.0 -1 imp:n=1\n1231 1 -1.0 -1 imp:n=1\n2 0 1 imp:n=0" in out
 
 
 def test_remove_cell(model: migjorn.Model) -> None:
-    assert model.remove_cell(2) is True
+    cell = model.cell(2)
+    assert cell.remove() is True
     assert model.cell(2) is None
     assert model.num_cells == 1
-    assert model.remove_cell(999) is False  # absent id
+    assert cell.remove() is False  # already gone
 
 
 def test_add_then_remove_is_identity(model: migjorn.Model) -> None:
     src = model.to_source()
-    model.add_cell("42 0 -1 imp:n=1")
-    model.remove_cell(42)
+    model.add_cell("42 0 -1 imp:n=1").remove()
     assert model.to_source() == src
 
 
@@ -88,7 +88,7 @@ def test_interleaved_edits_and_reads_stay_consistent(model: migjorn.Model) -> No
     assert cell.is_void
     cell.material = 1  # read-modify
     assert cell.material == 1  # read-after-write, no explicit flush
-    model.remove_cell(3)
+    cell.remove()
     assert model.cell(3) is None
 
 
@@ -118,12 +118,12 @@ def test_title_setter_creates_when_absent() -> None:
 # --- id setters ---------------------------------------------------------
 
 
-def test_cell_clone_workflow_via_add_cell_and_id_setter() -> None:
+def test_cell_clone_workflow_via_add_cell_and_set_id() -> None:
     m = migjorn.parse("t\n1 1 -1.0 -1 imp:n=1 vol=3\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\n")
     source = m.cell(1)
     assert source is not None
     clone = m.add_cell(source.text)
-    clone.id = 501
+    clone.set_id(501)
     assert clone.id == 501
     assert clone.material == 1
     assert clone.density == -1.0
@@ -138,11 +138,11 @@ def test_cell_clone_workflow_via_add_cell_and_id_setter() -> None:
     assert source.geometry_text == "-1"
 
 
-def test_cell_id_setter_leaves_existing_references_dangling() -> None:
+def test_set_id_leaves_existing_references_dangling() -> None:
     m = migjorn.parse("t\n1 0 -1 imp:n=1\n2 0 1 #1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n")
     cell = m.cell(1)
     assert cell is not None
-    cell.id = 501
+    cell.set_id(501)
     assert m.cell(1) is None
     assert m.cell(501) is not None
     other = m.cell(2)
@@ -151,31 +151,31 @@ def test_cell_id_setter_leaves_existing_references_dangling() -> None:
     assert m.validate() != []
 
 
-def test_surface_id_setter() -> None:
+def test_surface_set_id() -> None:
     m = migjorn.parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n")
     surface = m.surface(1)
     assert surface is not None
-    surface.id = 501
+    surface.set_id(501)
     assert surface.id == 501
     assert m.surface(1) is None
     assert m.surface(501) is not None
 
 
-def test_material_id_setter() -> None:
+def test_material_set_id() -> None:
     m = migjorn.parse("t\n1 1 -1.0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n")
     material = m.material(1)
     assert material is not None
-    material.id = 501
+    material.set_id(501)
     assert material.id == 501
     assert m.material(1) is None
     assert m.material(501) is not None
 
 
-def test_transform_id_setter() -> None:
+def test_transform_set_id() -> None:
     m = migjorn.parse("t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\ntr1 0 0 5\n")
     transform = m.transform(1)
     assert transform is not None
-    transform.id = 501
+    transform.set_id(501)
     assert transform.id == 501
     assert m.transform(1) is None
     assert m.transform(501) is not None
@@ -335,7 +335,7 @@ def test_insert_geometry_term_past_the_end_raises_value_error() -> None:
 
 
 def test_renumber_surfaces_updates_defs_and_refs(model: migjorn.Model) -> None:
-    model.offset_surfaces(100)
+    model.offset("surface", 100)
     out = model.to_source()
     assert "101 SO 5" in out  # definition
     assert "-101 imp:n=1" in out  # reference in cell 1, sense preserved
@@ -343,7 +343,7 @@ def test_renumber_surfaces_updates_defs_and_refs(model: migjorn.Model) -> None:
 
 def test_renumber_cells_updates_defs_and_complements() -> None:
     m = migjorn.parse("t\n1 0 -1 imp:n=1\n2 0 1 #1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n")
-    m.renumber_cells({1: 501})
+    m.renumber("cell", {1: 501})
     out = m.to_source()
     assert "501 0 -1" in out
     assert "#501" in out
@@ -351,5 +351,133 @@ def test_renumber_cells_updates_defs_and_complements() -> None:
 
 def test_renumber_is_otherwise_lossless(model: migjorn.Model) -> None:
     src = model.to_source()
-    model.renumber_surfaces({})  # empty mapping → no visible change
+    model.renumber("surface", {})  # empty mapping → no visible change
     assert model.to_source() == src
+
+
+# --- cell parameters --------------------------------------------------------
+
+
+def test_universe_lattice_and_importance_are_assignable() -> None:
+    m = migjorn.parse("t\n1 0 -1 imp:n=1\n2 0 1 imp:n=0\n\n1 SO 5\n\n")
+    cell = m.cell(1)
+    cell.universe = 3
+    cell.lattice = 1
+    cell.set_importance("n", 2)
+    cell.set_importance("p", 1)
+    assert (cell.universe, cell.lattice, cell.importance("n")) == (3, 1, 2.0)
+    assert cell.text == "1 0 -1 imp:n=2 u=3 lat=1 imp:p=1\n"
+    cell.universe = None
+    cell.lattice = None
+    cell.set_importance("p", None)
+    assert cell.text == "1 0 -1 imp:n=2\n"
+    with pytest.raises(ValueError, match="LAT is 1"):
+        cell.lattice = 7
+
+
+def test_a_parameter_given_by_a_data_card_is_not_added_to_a_cell() -> None:
+    m = migjorn.parse("t\n1 0 -1\n2 0 1\n\n1 SO 5\n\nimp:n 1 0\n")
+    with pytest.raises(ValueError, match="`imp:n` data card"):
+        m.cell(1).set_importance("n", 1)
+    with pytest.raises(ValueError, match="`imp:n` data card"):
+        m.cell(1).add_param("imp:n=1")
+    assert m.cell(1).text == "1 0 -1\n"
+
+
+# --- data cards -------------------------------------------------------------
+
+
+def test_data_cards_are_found_by_name_and_mnemonic() -> None:
+    m = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nf4:n 1\nf14:p 1\nfmesh24:n geom=xyz\nnps 1e5\n"
+    )
+    assert m.data_card("NPS").values == [1e5]
+    assert m.data_card("f14").particle == "p"
+    assert m.data_card("f4:p") is None
+    assert [d.name for d in m.data_cards("f")] == ["f4", "f14"]
+    assert [d.name for d in m.data_cards(mnemonic="fmesh")] == ["fmesh24"]
+
+
+def test_data_card_words_and_keywords_are_editable() -> None:
+    src = (
+        "t\n1 0 -1 imp:n=1\n\n1 SO 5\n\n"
+        "f4:n 1 $ flux\ne4 1 2 3\nsdef pos=0 0 0 $ source\n     erg=14\n"
+    )
+    m = migjorn.parse(src)
+    m.data_card("f4").words = [1, "2"]
+    m.data_card("e4").words = [1e-6, "9log", 20]
+    keys = ["pos", "erg", "par", "wgt"]
+    sdef = m.data_card("sdef")
+    sdef.set_keyword("pos", "0 0 5", keys)
+    sdef.set_keyword("erg", 2.5, keys)
+    sdef.set_keyword("par", "n", keys)
+    assert sdef.remove_keyword("wgt", keys) is False
+    with pytest.raises(ValueError, match="not one of the keywords"):
+        sdef.set_keyword("cel", 1, keys)
+    assert m.to_source().endswith(
+        "f4:n 1 2 $ flux\ne4 1e-6 9log 20\n"
+        "sdef pos=0 0 5 $ source\n     erg=2.5 par=n\n"
+    )
+    assert sdef.remove_keyword("erg", keys) is True
+    assert sdef.text == "sdef pos=0 0 5 $ source\n     par=n\n"
+    assert sdef.keyword_entries(keys)[0].numbers == [0.0, 0.0, 5.0]
+
+
+# --- materials --------------------------------------------------------------
+
+
+def test_material_entries_by_zaid_and_keywords() -> None:
+    m = migjorn.parse("t\n1 1 -1 -1 imp:n=1\n\n1 SO 5\n\nm1 1001.80c 2 8016.80c 1\n")
+    mat = m.material(1)
+    mat.set_fraction("8016", 1.5)
+    mat.set_zaid("1001.80c", "1002.80c")
+    mat.add_entry("6000.00c", -0.1)
+    mat.set_keyword("nlib", "80c")
+    assert mat.entry_index("6000") == 2
+    assert mat.text == "m1 1002.80c 2 8016.80c 1.5 6000.00c -0.1 nlib=80c\n"
+    mat.remove_entry(-1)
+    mat.remove_entry("1002.80c")
+    assert mat.remove_keyword("nlib") is True
+    assert mat.entries == [("8016.80c", 1.5)]
+    with pytest.raises(ValueError, match="no entry with ZAID 92235"):
+        mat.set_fraction("92235", 1)
+    with pytest.raises(ValueError, match="out of range"):
+        mat.remove_entry(3)
+
+
+# --- adding at a position, and refusing what MCNP would reject ----------------
+
+
+def test_cards_are_added_after_a_given_card() -> None:
+    m = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n\n1 SO 5\n2 SO 6\n\nm1 1001 1\nm2 8016 1\nnps 10\n"
+    )
+    m.add_surface("3 SO 7", after=1)
+    m.add_material("m3 6000 1", after=1)
+    m.add_transform("tr1 0 0 1")
+    m.add_transform("tr2 0 0 2", after=1)
+    m.add_data_card("mode n", after=m.material(2))
+    assert m.to_source() == (
+        "t\n1 0 -1 imp:n=1\n\n1 SO 5\n3 SO 7\n2 SO 6\n\n"
+        "m1 1001 1\nm3 6000 1\nm2 8016 1\nmode n\nnps 10\ntr1 0 0 1\ntr2 0 0 2\n"
+    )
+    with pytest.raises(ValueError, match="no surface 9"):
+        m.add_surface("4 SO 1", after=9)
+    with pytest.raises(ValueError, match="is not an Mn material card"):
+        m.add_material("nps 5", after=1)
+    with pytest.raises(TypeError, match="after= takes a DataCard"):
+        m.add_data_card("print", after=m.cell(1))  # type: ignore[arg-type]
+
+
+def test_cards_mcnp_would_reject_are_not_written() -> None:
+    src = "t\n1 0 -1 imp:n=1\n\n1 SO 5\n\nm1 1001 1\n"
+    m = migjorn.parse(src)
+    with pytest.raises(ValueError, match="no readable id"):
+        m.add_cell("garbage")
+    with pytest.raises(ValueError, match="RPP takes 6 coefficients, not 5"):
+        m.add_surface("2 RPP 0 1 0 1 0")
+    with pytest.raises(ValueError):
+        m.surface(1).text = "1 SO"
+    with pytest.raises(ValueError, match="void, so it has no density"):
+        m.cell(1).density = -1.0
+    assert m.to_source() == src

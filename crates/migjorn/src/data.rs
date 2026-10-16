@@ -15,7 +15,8 @@ pub(crate) struct DataHead {
     pub mnemonic: String,
     /// Trailing digits of the name token (`m1` -> 1, `sdef` -> None).
     pub number: Option<i64>,
-    pub particle: Option<String>,
+    /// Token of the `:particle` designator.
+    pub particle_tok: Option<usize>,
     pub name_tok: usize,
     /// Token index of the first value.
     pub values_start: usize,
@@ -35,11 +36,11 @@ pub(crate) fn head(card: &Card) -> Option<DataHead> {
     let name_tok = i;
 
     let mut cursor = next(card, i);
-    let mut particle = None;
+    let mut particle_tok = None;
     if cursor.is_some_and(|j| kind_at(card, j) == Some(SyntaxKind::Colon)) {
         let after = next(card, cursor.unwrap());
         if after.is_some_and(|j| kind_at(card, j) == Some(SyntaxKind::Ident)) {
-            particle = Some(card.token_text(after.unwrap()).to_owned());
+            particle_tok = after;
             cursor = next(card, after.unwrap());
         } else {
             cursor = after;
@@ -50,7 +51,7 @@ pub(crate) fn head(card: &Card) -> Option<DataHead> {
         starred,
         mnemonic: alpha.to_ascii_lowercase(),
         number,
-        particle,
+        particle_tok,
         name_tok,
         values_start: cursor.unwrap_or(card.tokens().len()),
     })
@@ -67,55 +68,67 @@ pub(crate) fn transform_id(head: &DataHead) -> Option<i64> {
     (head.mnemonic == "tr").then_some(head.number).flatten()
 }
 
-/// Material entries as `(zaid, fraction)` pairs.
+/// Keywords an `Mn` card may carry after its `zaid fraction` pairs (MCNP 6.2
+/// and 6.3).
+pub(crate) const MATERIAL_KEYWORDS: [&str; 16] = [
+    "gas", "estep", "hstep", "nlib", "plib", "pnlib", "elib", "hlib", "alib", "slib", "tlib",
+    "dlib", "cond", "refi", "refc", "refs",
+];
+
+/// Token index of a material card's first keyword (`nlib=`, `gas`, ...), or
+/// the card's end. ZAIDs and fractions are numbers, so the first identifier
+/// ends the entries.
+pub(crate) fn material_keywords_start(card: &Card, head: &DataHead) -> usize {
+    let end = card.tokens().len();
+    let mut i = head.values_start;
+    while let Some(k) = sig(card, i) {
+        if kind_at(card, k) == Some(SyntaxKind::Ident) {
+            return k;
+        }
+        i = k + 1;
+    }
+    end
+}
+
+/// Material entries as `(zaid, fraction)` pairs, up to the first keyword.
 ///
 /// The ZAID keeps its library suffix (`1001.31c`) verbatim. A positive fraction
 /// is atomic, a negative one is by weight; both are returned as written.
-pub(crate) fn material_entries(card: &Card, head: &DataHead) -> (Vec<(String, f64)>, bool) {
-    let mut out = Vec::new();
-    let mut well_formed = true;
-    let end = card.tokens().len();
-    let mut i = head.values_start;
-
-    while i < end {
-        let Some(zaid_tok) = sig(card, i) else { break };
-        if zaid_tok >= end {
-            break;
-        }
-        let zaid = card.token_text(zaid_tok).to_owned();
-        let Some(frac_tok) = next(card, zaid_tok) else {
-            well_formed = false;
-            break;
-        };
-        match float_at(card, frac_tok) {
-            Some(frac) => out.push((zaid, frac)),
-            None => {
-                well_formed = false;
-                break;
-            }
-        }
-        i = frac_tok + 1;
-    }
-
-    (out, well_formed)
+pub(crate) fn material_entries<'a>(card: &'a Card, head: &DataHead) -> (Vec<(&'a str, f64)>, bool) {
+    let tokens = material_entry_tokens(card, head);
+    let entries = tokens
+        .iter()
+        .map(|&(z, f)| (card.token_text(z), float_at(card, f).expect("checked")))
+        .collect();
+    let read_to = tokens.last().map_or(head.values_start, |&(_, f)| f + 1);
+    let well_formed = sig(card, read_to).is_none_or(|k| k == material_keywords_start(card, head))
+        && crate::values::keyword_entries(
+            card,
+            material_keywords_start(card, head),
+            &MATERIAL_KEYWORDS,
+        )
+        .is_ok();
+    (entries, well_formed)
 }
 
 /// Token indices of each material entry as `(zaid_tok, frac_tok)` pairs, in file
-/// order. This is the edit-side companion to [`material_entries`]: the reader
-/// wants the parsed values, an edit wants the token to rewrite. Stops at the
-/// first entry it cannot read a fraction for, exactly as the reader does, so the
-/// two always agree on which entries exist.
+/// order, up to the first keyword. This is the edit-side companion to
+/// [`material_entries`]: the reader wants the parsed values, an edit wants the
+/// token to rewrite. Stops at the first entry it cannot read a fraction for,
+/// exactly as the reader does, so the two always agree on which entries exist.
 pub(crate) fn material_entry_tokens(card: &Card, head: &DataHead) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let end = card.tokens().len();
+    let end = material_keywords_start(card, head);
     let mut i = head.values_start;
 
     while i < end {
-        let Some(zaid_tok) = sig(card, i) else { break };
-        if zaid_tok >= end {
+        let Some(zaid_tok) = sig(card, i).filter(|&k| k < end) else {
+            break;
+        };
+        if kind_at(card, zaid_tok) != Some(SyntaxKind::Number) {
             break;
         }
-        let Some(frac_tok) = next(card, zaid_tok) else {
+        let Some(frac_tok) = next(card, zaid_tok).filter(|&k| k < end) else {
             break;
         };
         if float_at(card, frac_tok).is_none() {
@@ -128,102 +141,23 @@ pub(crate) fn material_entry_tokens(card: &Card, head: &DataHead) -> Vec<(usize,
     out
 }
 
-/// Token index of the first value of a data card (past name/`:particle`), and the
-/// index just past the last significant token. Used to replace a whole coefficient
-/// list (transforms) in one splice.
-pub(crate) fn values_span(card: &Card, from: usize) -> Option<(usize, usize)> {
-    let end = card.tokens().len();
-    let first = sig(card, from).filter(|&k| k < end)?;
-    let mut last = first;
-    let mut i = first;
-    while i < end {
-        let Some(k) = sig(card, i) else { break };
-        if k >= end {
-            break;
-        }
-        if float_at(card, k).is_none() {
-            break;
-        }
-        last = k;
-        i = k + 1;
-    }
-    Some((first, last))
-}
-
-/// The numeric values of a data card, trivia skipped, up to the first token
-/// that is not a number (see [`values_problem`]). Used for transforms.
-pub(crate) fn values(card: &Card, from: usize) -> Vec<f64> {
-    let mut out = Vec::new();
-    let end = card.tokens().len();
-    let mut i = from;
-    while i < end {
-        let Some(k) = sig(card, i) else { break };
-        if k >= end {
-            break;
-        }
-        match float_at(card, k) {
-            Some(v) => out.push(v),
-            None => break,
-        }
-        i = k + 1;
-    }
-    out
-}
-
-/// The first value of a data card that is not a number, as a token range and
-/// a message. Shortcuts (`2J`, `3R`) are not expanded and land here too.
-pub(crate) fn values_problem(card: &Card, from: usize) -> Option<(Range<usize>, String)> {
-    let end = card.tokens().len();
-    let mut i = from;
-    while let Some(k) = sig(card, i) {
-        if k >= end {
-            break;
-        }
-        if float_at(card, k).is_none() {
-            return Some((
-                k..k + 1,
-                crate::surface::non_number_message(card.token_text(k)),
-            ));
-        }
-        i = k + 1;
-    }
-    None
-}
-
-/// Why a `TRn` card's values cannot be read: a value that is not a number, or
-/// a count MCNP does not accept. Trailing `nJ` jumps are fine: MCNP reads them
-/// as values left off, which is what [`values`] returns.
+/// Why a `TRn` card's values cannot be read: a value that is not a number or
+/// a shortcut, or a transform MCNP would not build (a count it does not
+/// accept, a degenerate rotation, an `m` other than 1 or -1).
 pub(crate) fn transform_problem(card: &Card, head: &DataHead) -> Option<(Range<usize>, String)> {
-    if let Some((toks, message)) = values_problem(card, head.values_start) {
-        if !only_jumps_from(card, toks.start) {
-            return Some((toks, message));
-        }
-    }
-    let n = values(card, head.values_start).len();
-    (!crate::param::transform_length_ok(n, false)).then(|| {
-        (
-            head.name_tok..card.tokens().len(),
-            crate::param::transform_length_message(n),
-        )
-    })
+    transform_affine(card, head).err()
 }
 
-/// Whether every value from token `from` on is a jump: `J` or `nJ`.
-fn only_jumps_from(card: &Card, from: usize) -> bool {
-    let end = card.tokens().len();
-    let mut i = from;
-    while let Some(k) = sig(card, i) {
-        if k >= end {
-            break;
-        }
-        let t = card.token_text(k);
-        let Some(count) = t.strip_suffix(['j', 'J']) else {
-            return false;
-        };
-        if !count.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        i = k + 1;
-    }
-    true
+/// The transform a `TRn` card defines, or why it cannot be read: as a token
+/// range and a message.
+pub(crate) fn transform_affine(
+    card: &Card,
+    head: &DataHead,
+) -> Result<crate::Affine, (Range<usize>, String)> {
+    let values = crate::values::Values::new(card, head.values_start, card.tokens().len());
+    let expanded = values
+        .expand()
+        .map_err(|e| (crate::surface::token_range(card, &e.span), e.message))?;
+    crate::Affine::from_values(&expanded, head.starred)
+        .map_err(|message| (head.name_tok..card.tokens().len(), message))
 }

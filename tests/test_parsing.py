@@ -9,11 +9,11 @@ Run: ``pytest tests/test_parsing.py -q``.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import migjorn
 import pytest
-import tomllib
 
 HERE = Path(__file__).parent
 CORPUS = HERE / "corpus"
@@ -73,16 +73,44 @@ def test_materials_and_transforms(models, name: str) -> None:
         assert mat is not None, f"{name}: material {mid} not found"
         got = [[z, f] for (z, f) in mat.entries]
         assert got == want["entries"], f"{name}: material {mid} entries"
+        _known(want, {"entries"})
     for tid, want in exp.get("transform", {}).items():
         tr = model.transform(int(tid))
         assert tr is not None, f"{name}: transform {tid} not found"
         if "degrees" in want:
             assert tr.degrees == want["degrees"], f"{name}: transform {tid} degrees"
-        if "displacement" in want:
-            assert list(tr.displacement) == want["displacement"]
+        if "translation" in want:
+            assert list(tr.affine.translation) == want["translation"]
+        _known(want, {"degrees", "translation"})
+
+
+CELL_KEYS = {
+    "material",
+    "density",
+    "void",
+    "signed_surfaces",
+    "surface_ids",
+    "cell_refs",
+    "like",
+    "universe",
+    "lattice",
+    "imp_n",
+    "imp_p",
+    "vol",
+    "fill_universe",
+    "fill_degrees",
+}
+SURFACE_KEYS = {"mnemonic", "coeffs", "reflective", "white", "transform"}
+
+
+def _known(want: dict, keys: set[str]) -> None:
+    """A key this checker does not know would assert nothing: fail instead."""
+    unknown = set(want) - keys
+    assert not unknown, f"unknown expectation keys {sorted(unknown)}"
 
 
 def _check_cell(cell: migjorn.Cell, want: dict) -> None:
+    _known(want, CELL_KEYS)
     if "material" in want:
         assert cell.material == want["material"]
     if "density" in want:
@@ -109,13 +137,14 @@ def _check_cell(cell: migjorn.Cell, want: dict) -> None:
         assert cell.param("vol").value == want["vol"]  # type: ignore
     if "fill_universe" in want:
         assert cell.fill.universe == want["fill_universe"]  # type: ignore
-    if "fill_starred" in want:
-        assert cell.fill.starred == want["fill_starred"]  # type: ignore
+    if "fill_degrees" in want:
+        assert cell.fill.transform.degrees == want["fill_degrees"]  # type: ignore
 
 
 def _check_surface(surf: migjorn.Surface, want: dict) -> None:
-    if "kind" in want:
-        assert surf.kind == want["kind"]
+    _known(want, SURFACE_KEYS)
+    if "mnemonic" in want:
+        assert surf.mnemonic == want["mnemonic"]
     if "coeffs" in want:
         assert list(surf.coeffs) == pytest.approx(want["coeffs"])
     if "reflective" in want:

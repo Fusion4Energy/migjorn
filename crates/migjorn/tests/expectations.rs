@@ -5,7 +5,7 @@
 //! understand the *structure*. It mirrors `tests/test_parsing.py` fact for fact,
 //! so that suite is green by construction once the Python bindings exist.
 
-use migjorn::{CellView, Model, SurfaceView};
+use migjorn::{Cell, Fill, Model, Surface, TransformSpec};
 use std::path::{Path, PathBuf};
 use toml::Value;
 
@@ -49,6 +49,16 @@ fn ints(v: &Value) -> Vec<i64> {
     v.as_array().expect("array").iter().map(int).collect()
 }
 
+/// A key a checker does not know would assert nothing: fail instead.
+fn known(at: &str, want: &toml::Table, keys: &[&str]) {
+    for key in want.keys() {
+        assert!(
+            keys.contains(&key.as_str()),
+            "{at}: unknown expectation key `{key}`"
+        );
+    }
+}
+
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
@@ -90,8 +100,9 @@ fn every_pinned_fact_holds() {
                 let material = model
                     .material(id)
                     .unwrap_or_else(|| panic!("{name}: material {id} not found"));
+                known(name, want.as_table().expect("table"), &["entries"]);
                 if let Some(entries) = want.get("entries") {
-                    let got: Vec<(String, f64)> = material.entries();
+                    let got: Vec<(&str, f64)> = material.entries();
                     let want: Vec<(String, f64)> = entries
                         .as_array()
                         .expect("entries array")
@@ -116,6 +127,11 @@ fn every_pinned_fact_holds() {
                 let transform = model
                     .transform(id)
                     .unwrap_or_else(|| panic!("{name}: transform {id} not found"));
+                known(
+                    name,
+                    want.as_table().expect("table"),
+                    &["degrees", "translation"],
+                );
                 if let Some(v) = want.get("degrees") {
                     assert_eq!(
                         transform.degrees(),
@@ -123,12 +139,12 @@ fn every_pinned_fact_holds() {
                         "{name}: transform {id} degrees"
                     );
                 }
-                if let Some(v) = want.get("displacement") {
-                    let got = transform.displacement();
+                if let Some(v) = want.get("translation") {
+                    let got = transform.affine().expect("transform reads").translation;
                     let want = floats(v);
-                    assert_eq!(got.len(), want.len(), "{name}: transform {id} displacement");
+                    assert_eq!(got.len(), want.len(), "{name}: transform {id} translation");
                     for (g, w) in got.iter().zip(&want) {
-                        assert!(close(*g, *w), "{name}: transform {id} displacement");
+                        assert!(close(*g, *w), "{name}: transform {id} translation");
                     }
                 }
             }
@@ -138,10 +154,10 @@ fn every_pinned_fact_holds() {
 
 fn check_counts(name: &str, model: &Model, section: &toml::Table) {
     for (key, got) in [
-        ("num_cells", model.num_cells()),
-        ("num_surfaces", model.num_surfaces()),
-        ("num_materials", model.num_materials()),
-        ("num_transforms", model.num_transforms()),
+        ("num_cells", model.cells().count()),
+        ("num_surfaces", model.surfaces().count()),
+        ("num_materials", model.materials().count()),
+        ("num_transforms", model.transforms().count()),
     ] {
         if let Some(want) = section.get(key) {
             assert_eq!(got as i64, int(want), "{name}: {key}");
@@ -149,8 +165,28 @@ fn check_counts(name: &str, model: &Model, section: &toml::Table) {
     }
 }
 
-fn check_cell(name: &str, id: i64, cell: CellView<'_>, want: &toml::Table) {
+fn check_cell(name: &str, id: i64, cell: Cell<'_>, want: &toml::Table) {
     let at = format!("{name}: cell {id}");
+    known(
+        &at,
+        want,
+        &[
+            "material",
+            "density",
+            "void",
+            "signed_surfaces",
+            "surface_ids",
+            "cell_refs",
+            "like",
+            "universe",
+            "lattice",
+            "imp_n",
+            "imp_p",
+            "vol",
+            "fill_universe",
+            "fill_degrees",
+        ],
+    );
     if let Some(v) = want.get("material") {
         assert_eq!(cell.material(), Some(int(v)), "{at} material");
     }
@@ -188,7 +224,7 @@ fn check_cell(name: &str, id: i64, cell: CellView<'_>, want: &toml::Table) {
         assert_eq!(cell.like(), Some(int(v)), "{at} like");
     }
     if let Some(v) = want.get("universe") {
-        assert_eq!(cell.universe(), Some(int(v)), "{at} universe");
+        assert_eq!(cell.universe(), Ok(Some(int(v))), "{at} universe");
     }
     if let Some(v) = want.get("lattice") {
         assert_eq!(
@@ -206,30 +242,44 @@ fn check_cell(name: &str, id: i64, cell: CellView<'_>, want: &toml::Table) {
         }
     }
     if let Some(v) = want.get("fill_universe") {
-        let fill = cell.fill().unwrap_or_else(|| panic!("{at} has no fill"));
-        assert_eq!(fill.universe, int(v), "{at} fill universe");
+        let fill = cell
+            .fill()
+            .unwrap()
+            .unwrap_or_else(|| panic!("{at} has no fill"));
+        assert_eq!(fill.universes(), [int(v)], "{at} fill universe");
     }
-    if let Some(v) = want.get("fill_starred") {
-        let fill = cell.fill().unwrap_or_else(|| panic!("{at} has no fill"));
-        assert_eq!(
-            fill.starred,
-            v.as_bool().expect("bool"),
-            "{at} fill starred"
-        );
+    if let Some(v) = want.get("fill_degrees") {
+        let fill = cell
+            .fill()
+            .unwrap()
+            .unwrap_or_else(|| panic!("{at} has no fill"));
+        let Fill::Single {
+            transform: Some(TransformSpec::Inline { degrees, .. }),
+            ..
+        } = fill
+        else {
+            panic!("{at}: no inline fill transform")
+        };
+        assert_eq!(degrees, v.as_bool().expect("bool"), "{at} fill degrees");
     }
 }
 
-fn check_surface(name: &str, id: i64, surface: SurfaceView<'_>, want: &toml::Table) {
+fn check_surface(name: &str, id: i64, surface: Surface<'_>, want: &toml::Table) {
     let at = format!("{name}: surface {id}");
-    if let Some(v) = want.get("kind") {
+    known(
+        &at,
+        want,
+        &["mnemonic", "coeffs", "reflective", "white", "transform"],
+    );
+    if let Some(v) = want.get("mnemonic") {
         assert_eq!(
-            surface.kind(),
+            surface.mnemonic(),
             Some(v.as_str().expect("string")),
-            "{at} kind"
+            "{at} mnemonic"
         );
     }
     if let Some(v) = want.get("coeffs") {
-        let got = surface.coeffs();
+        let got = surface.coeffs().expect("coefficients read");
         let w = floats(v);
         assert_eq!(got.len(), w.len(), "{at} coeff count: {got:?}");
         for (g, e) in got.iter().zip(&w) {

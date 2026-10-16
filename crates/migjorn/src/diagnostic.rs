@@ -19,7 +19,7 @@ pub struct Diagnostic {
     /// Byte range in the source **as parsed**. Edits do not move these; they
     /// describe the last parse.
     ///
-    /// Diagnostics read off a single card (`CellView::diagnostics`, ...) are
+    /// Diagnostics read off a single card (`Cell::diagnostics`, ...) are
     /// the exception: their span is relative to that card's own current text.
     pub span: Range<usize>,
     /// The card the diagnostic is about, as a stable slot (resolve it with
@@ -66,6 +66,34 @@ impl Diagnostic {
             + 1
     }
 }
+
+/// Why a value could not be read from a card: the error of every fallible
+/// getter (`Cell::fill`, `Surface::coeffs`, `Transform::affine`, ...).
+///
+/// `span` is a byte range in the card's text ([`crate::Cell::text`] and the
+/// like) of the token(s) at fault, so `&text[span]` is what to underline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadError {
+    pub message: String,
+    pub span: Range<usize>,
+}
+
+impl ReadError {
+    pub(crate) fn new(message: impl Into<String>, span: Range<usize>) -> ReadError {
+        ReadError {
+            message: message.into(),
+            span,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReadError {}
 
 /// A diagnostic recorded against a card, before card offsets are known.
 pub(crate) struct Pending {

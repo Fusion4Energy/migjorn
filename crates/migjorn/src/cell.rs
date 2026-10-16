@@ -602,9 +602,9 @@ pub(crate) fn param_problems(card: &Card, range: &Range<usize>) -> Vec<(Range<us
         let v = &p.value_tokens;
         let is = |name: &str| key.eq_ignore_ascii_case(name);
         let res = if is("fill") {
-            param::read_fill(card, v).map(drop)
+            param::read_fill(card, v, p.starred).map(drop)
         } else if is("trcl") {
-            param::read_trcl(card, v).map(drop)
+            param::read_trcl(card, v, p.starred).map(drop)
         } else if is("u") {
             param::read_int(card, "U", v).map(drop)
         } else if is("mat") {
@@ -653,99 +653,6 @@ fn slice_tokens(card: &Card, range: Range<usize>) -> String {
     let from = tokens[range.start].start as usize;
     let to = tokens[end - 1].end() as usize;
     card.text()[from..to].trim().to_owned()
-}
-
-/// A cell's `fill=` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fill {
-    pub universe: i64,
-    pub starred: bool,
-    /// The parenthesised transform that may follow the universe, verbatim.
-    pub transform: Option<String>,
-}
-
-impl Fill {
-    /// A fill of `universe`, not starred, with no transform.
-    pub fn new(universe: i64) -> Fill {
-        Fill {
-            universe,
-            starred: false,
-            transform: None,
-        }
-    }
-
-    /// Attach a transform, given verbatim and parenthesised — `"(30)"` for a
-    /// named transform, `"(0 0 5 90 0 90)"` for an inline one. This is exactly
-    /// the form [`Fill::transform`] returns, so a value read off one cell can
-    /// be passed straight to another's fill with no reformatting; wrapping it
-    /// in parentheses again (`"((30))"`) is the mistake this exists to make
-    /// unnecessary.
-    pub fn with_transform(mut self, parenthesised: impl Into<String>) -> Fill {
-        self.transform = Some(parenthesised.into());
-        self
-    }
-
-    pub fn starred(mut self, yes: bool) -> Fill {
-        self.starred = yes;
-        self
-    }
-}
-
-/// Renders as the parameter text `Model::set_fill` writes onto a cell:
-/// `*fill=2 (30)` or `fill=2`.
-impl fmt::Display for Fill {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.starred {
-            f.write_str("*")?;
-        }
-        write!(f, "fill={}", self.universe)?;
-        if let Some(t) = &self.transform {
-            write!(f, " {t}")?;
-        }
-        Ok(())
-    }
-}
-
-/// Read a `fill` / `*fill` parameter.
-///
-/// Returns `None` for the lattice-array form (`fill=0:2 0:1 0:0 5 6 ...`), which
-/// names many universes rather than one.
-pub(crate) fn fill(card: &Card, p: &CellParam) -> Option<Fill> {
-    let tokens = card.tokens();
-    let end = p.value_tokens.end.min(tokens.len());
-    let mut i = sig(card, p.value_tokens.start)?;
-    if i >= end {
-        return None;
-    }
-    // A `:` at the top of the value means an index range, i.e. the array form.
-    for k in p.value_tokens.start..end {
-        if kind_at(card, k) == Some(SyntaxKind::Colon) {
-            return None;
-        }
-    }
-
-    let universe = int_at(card, i)?;
-    i = match next(card, i) {
-        Some(j) if j < end => j,
-        _ => {
-            return Some(Fill {
-                universe,
-                starred: p.starred,
-                transform: None,
-            })
-        }
-    };
-
-    let transform = if kind_at(card, i) == Some(SyntaxKind::LParen) {
-        Some(slice_tokens(card, i..end))
-    } else {
-        None
-    };
-    Some(Fill {
-        universe,
-        starred: p.starred,
-        transform,
-    })
 }
 
 /// A bare-letter data shortcut (`J` jump, `R` repeat, `I` interpolate, `M`

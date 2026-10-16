@@ -35,10 +35,10 @@ fn typed_layer_on_the_reference_model() {
     println!("emit        {emit:>8.3} s  (budget 0.200 s)");
     println!(
         "cells {} / surfaces {} / materials {} / transforms {}",
-        model.num_cells(),
-        model.num_surfaces(),
-        model.num_materials(),
-        model.num_transforms()
+        model.cells().count(),
+        model.surfaces().count(),
+        model.materials().count(),
+        model.transforms().count()
     );
     println!("diagnostics {}", model.diagnostics().len());
     for d in model.diagnostics().iter().take(5) {
@@ -108,7 +108,14 @@ fn every_cell_and_surface_projects_without_panicking() {
         if !surface.well_formed() {
             malformed_surfaces += 1;
         }
-        std::hint::black_box(surface.coeffs());
+        std::hint::black_box(surface.coeffs().ok());
+    }
+
+    let mut malformed_transforms = 0usize;
+    for transform in model.transforms() {
+        if transform.affine().is_err() {
+            malformed_transforms += 1;
+        }
     }
 
     println!("cells with a material: {with_material}");
@@ -126,5 +133,9 @@ fn every_cell_and_surface_projects_without_panicking() {
     assert_eq!(
         malformed_surfaces, 0,
         "reference model: {malformed_surfaces} surface(s) failed to parse a field"
+    );
+    assert_eq!(
+        malformed_transforms, 0,
+        "reference model: {malformed_transforms} transform(s) failed to build"
     );
 }

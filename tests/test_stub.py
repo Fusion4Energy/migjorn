@@ -15,8 +15,8 @@ from pathlib import Path
 
 import migjorn
 
-# Classes whose members are compared. MergeError is excluded — it only subclasses
-# ValueError and declares no members of its own.
+# Classes whose members are compared. MergeError and ReadError are excluded —
+# they only subclass ValueError and declare no members of their own.
 CLASSES = [
     "Model",
     "Cell",
@@ -25,9 +25,14 @@ CLASSES = [
     "Transform",
     "DataCard",
     "Fill",
+    "TransformSpec",
+    "Affine",
+    "KeywordEntry",
     "CellParam",
     "GeometryTerm",
     "Diagnostic",
+    "Problem",
+    "Expr",
 ]
 
 
@@ -67,6 +72,7 @@ def test_stub_declares_every_documented_class() -> None:
     assert hasattr(migjorn, "parse")
     assert hasattr(migjorn, "MergeError")
     assert issubclass(migjorn.MergeError, ValueError)
+    assert issubclass(migjorn.ReadError, ValueError)
 
 
 def test_class_members_match_runtime() -> None:

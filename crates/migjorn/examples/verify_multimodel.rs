@@ -67,7 +67,11 @@ fn main() {
     let t0 = Instant::now();
     let cleared: Vec<Model> = srcs
         .par_iter()
-        .map(|src| Model::parse(src).clear_data_cards())
+        .map(|src| {
+            let mut m = Model::parse(src);
+            m.clear_data_cards();
+            m
+        })
         .collect();
     let t_parse = t0.elapsed();
 
@@ -91,7 +95,7 @@ fn main() {
         t_parse,
         t_merge,
         t_validate,
-        base.num_cells(),
+        base.cells().count(),
         problems.len()
     );
 }

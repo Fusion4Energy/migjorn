@@ -21,7 +21,7 @@ num_materials = 1
 num_transforms = 0
 cell.1 = { material = 1, density = -1.0, void = false, signed_surfaces = [-1], imp_n = "1" }
 cell.2 = { material = 0, void = true, signed_surfaces = [1] }
-surface.1 = { kind = "SO", coeffs = [5.0], reflective = false, white = false }
+surface.1 = { mnemonic = "SO", coeffs = [5.0], reflective = false, white = false }
 
 [comments_and_continuations]
 round_trips = true
@@ -51,7 +51,7 @@ num_cells = 4
 num_surfaces = 4
 num_transforms = 1
 cell.1 = { material = 1, universe = 5, imp_n = "1", imp_p = "0", vol = "3.0" }
-cell.2 = { material = 0, fill_universe = 7, fill_starred = true }
+cell.2 = { material = 0, fill_universe = 7, fill_degrees = true }
 cell.3 = { material = 0, fill_universe = 8 }
 cell.4 = { material = 0, universe = -3 }
 
@@ -60,14 +60,14 @@ round_trips = true
 num_cells = 2
 num_surfaces = 8
 num_transforms = 1
-surface.1 = { kind = "SO", coeffs = [5.0] }
-surface.2 = { kind = "PX", reflective = true }
-surface.3 = { kind = "PY", white = true }
-surface.4 = { kind = "PZ", transform = 3 }
-surface.5 = { kind = "SO", transform = -3 }
-surface.6 = { kind = "GQ", coeffs = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -25.0] }
-surface.7 = { kind = "C/X", coeffs = [0.0, 0.0, 2.0] }
-surface.10 = { kind = "RPP", coeffs = [558.36, 902.0, -428.58, -105.42, 438.7, 662.54] }
+surface.1 = { mnemonic = "SO", coeffs = [5.0] }
+surface.2 = { mnemonic = "PX", reflective = true }
+surface.3 = { mnemonic = "PY", white = true }
+surface.4 = { mnemonic = "PZ", transform = 3 }
+surface.5 = { mnemonic = "SO", transform = -3 }
+surface.6 = { mnemonic = "GQ", coeffs = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -25.0] }
+surface.7 = { mnemonic = "C/X", coeffs = [0.0, 0.0, 2.0] }
+surface.10 = { mnemonic = "RPP", coeffs = [558.36, 902.0, -428.58, -105.42, 438.7, 662.54] }
 
 [data_cards]
 round_trips = true
@@ -77,7 +77,7 @@ num_materials = 2
 num_transforms = 2
 material.1 = { entries = [["1001.31c", 2.0], ["8016.31c", 1.0]] }
 material.2 = { entries = [["26000", -0.98], ["6000", -0.02]] }
-transform.6 = { degrees = true, displacement = [0.0, 0.0, 0.0] }
+transform.6 = { degrees = true, translation = [0.0, 0.0, 0.0] }
 
 [shortcuts]
 round_trips = true
@@ -112,7 +112,7 @@ num_transforms = 0
 # `6.02+23`, `1.0-1` etc. are MCNP's Fortran-style exponent with the `e`
 # dropped; a plain `str::parse::<f64>()` rejects these outright.
 cell.1 = { material = 1, density = -6.02e23, void = false, signed_surfaces = [-1], imp_n = "1" }
-surface.1 = { kind = "SO", coeffs = [0.1] }
+surface.1 = { mnemonic = "SO", coeffs = [0.1] }
 material.1 = { entries = [["1001.31c", 0.1], ["8016.31c", 0.8]] }
 
 [bom_and_whitespace]
@@ -132,5 +132,5 @@ num_materials = 1
 cell.1 = { material = 1, density = -1.0, void = false, signed_surfaces = [-1, 2, -3] }
 cell.2 = { material = 0, void = true, signed_surfaces = [1, -2, -4], imp_n = "0" }
 cell.3 = { material = 0, void = true, signed_surfaces = [-5, 6], imp_n = "1" }
-surface.1 = { kind = "SO", coeffs = [5.0] }
-surface.6 = { kind = "PY", coeffs = [1.0] }
+surface.1 = { mnemonic = "SO", coeffs = [5.0] }
+surface.6 = { mnemonic = "PY", coeffs = [1.0] }

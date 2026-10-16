@@ -367,6 +367,18 @@ impl Cst {
     pub fn end_of_block(&self, kind: CardKind) -> Option<usize> {
         self.kinds.iter().rposition(|&k| k == kind).map(|i| i + 1)
     }
+
+    /// File positions from just past the last cell or surface card to the
+    /// end: the data block and whatever follows it. Costs a backward scan
+    /// over that range only, not over the cell and surface blocks.
+    pub fn data_block(&self) -> std::ops::Range<usize> {
+        let start = self
+            .kinds
+            .iter()
+            .rposition(|&k| matches!(k, CardKind::Cell | CardKind::Surface))
+            .map_or(0, |i| i + 1);
+        start..self.kinds.len()
+    }
 }
 
 impl std::fmt::Debug for Cst {
