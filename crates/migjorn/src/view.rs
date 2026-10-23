@@ -500,10 +500,11 @@ impl<'a> DataCard<'a> {
     }
 
     /// The bins of a tally card (`F1`, `F2`, `F4`, `F6`, `F7`, `F8`, starred
-    /// or not), as MCNP makes them: groups scored as one, the `T` bin, and
-    /// repeated-structure chains expanded the way MCNP expands them (see
-    /// [`TallyBin`]). `Err` for any other card, `F5` detectors included (their
-    /// values are coordinates), and for bins MCNP would reject.
+    /// or not), as MCNP makes them: groups scored as one, the `T` bin (one,
+    /// last), shortcuts written out, and repeated-structure chains expanded
+    /// the way MCNP expands them (see [`TallyBin`]). `Err` for any other
+    /// card, `F5` detectors included (their values are coordinates), and for
+    /// bins MCNP would reject, pointing at the words at fault.
     pub fn tally_bins(&self) -> Result<Vec<TallyBin>, ReadError> {
         let values = self.values();
         let tally = self
@@ -520,8 +521,7 @@ impl<'a> DataCard<'a> {
                 values.span(),
             ));
         }
-        let text: Vec<&str> = values.words().collect();
-        tally::read_bins(&text.join(" "), values.span())
+        tally::read_bins(self.require(), values.tokens())
     }
 
     /// Split a keyword card (`FMESH`, `SDEF`, `KCODE`-style, `READ`, ...)

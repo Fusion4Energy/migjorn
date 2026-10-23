@@ -24,6 +24,7 @@ use std::ops::Range;
 use crate::compose::IdKind;
 use crate::data::{self, DataHead};
 use crate::scan::{kind_at, parse_int, prev, sig, split_name};
+use crate::tally::{self, Tok};
 use crate::values::{keyword_entries, Shortcut};
 
 /// What an id on a data card does with the thing it names.
@@ -659,8 +660,9 @@ fn keyword_refs(
     }
 }
 
-/// `Fn` bins: surfaces for types 1 and 2, cells for 4, 6, 7 and 8, with
-/// `( ... )` groups, `<` chains and `[...]` lattice indices.
+/// `Fn` bins: surfaces for types 1 and 2, cells for 4, 6, 7 and 8, read
+/// into pieces the way [`DataCard::tally_bins`](crate::DataCard::tally_bins)
+/// reads them, so the two agree on which words are ids.
 fn tally_bins(card: &Card, head: &DataHead, _: &Context, out: &mut CardRefs) {
     let kind = match head.number.map(|n| n % 10) {
         Some(1 | 2) => Surface,
@@ -668,19 +670,12 @@ fn tally_bins(card: &Card, head: &DataHead, _: &Context, out: &mut CardRefs) {
         _ => return,
     };
     let range = head.values_start..card.tokens().len();
-    let mut brackets = false;
-    for k in words_in(card, range.clone()) {
-        let text = card.token_text(k);
-        if kind_at(card, k) == Some(SyntaxKind::Number) && !brackets {
-            id_word(card, k, kind, Role::Ref, out);
-        } else if kind_at(card, k) == Some(SyntaxKind::Ident) {
-            shortcut_word(card, k, kind, out);
-        }
-        if text.contains('[') {
-            brackets = true;
-        }
-        if text.contains(']') {
-            brackets = false;
+    for piece in tally::pieces(card, range.clone()) {
+        match piece.tok {
+            Tok::Number(..) => id_word(card, piece.at.start, kind, Role::Ref, out),
+            Tok::Shortcut(_) => shortcut_word(card, piece.at.start, kind, out),
+            Tok::Bad(reason) => out.unread(kind, piece.at, reason),
+            _ => {}
         }
     }
     out.runs.push(Run {

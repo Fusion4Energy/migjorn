@@ -43,6 +43,7 @@ order. In API terms:
 | Data-card heads | `DataCard::{name, mnemonic, number, particle, starred}` | same properties |
 | Value lists | `DataCard::values() -> Values` (`words`, `text`, `numbers()`, `expand()`) | `DataCard.words`, `DataCard.values` |
 | Keyword cards | `DataCard::keyword_entries(&[…]) -> Vec<KeywordEntry>` | `keyword_entries([...]) -> list[KeywordEntry]` (`.values`, `.numbers`) |
+| Tally bins | `DataCard::tally_bins() -> Result<Vec<TallyBin>>` (`Levels` of `BinRef`, or `Total`; `Display` as MCNP names the bin) | — |
 | Transforms | `Transform::affine()`, `TransformSpec::affine(&model)`, `Affine::from_mcnp` | `Transform.affine`, `TransformSpec.affine(model)`, `Affine.from_mcnp` |
 | `READ` cards | `read_files() -> Vec<ReadFile>` | `read_files() -> list[str]` |
 | Errors | `ReadError { message, span }` (reads), `EditError` (edits) | `ReadError(ValueError)`, `ValueError`, `MergeError(ValueError)` |
