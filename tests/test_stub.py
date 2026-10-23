@@ -28,6 +28,8 @@ CLASSES = [
     "TransformSpec",
     "Affine",
     "KeywordEntry",
+    "BinRef",
+    "TallyBin",
     "CellParam",
     "GeometryTerm",
     "Diagnostic",

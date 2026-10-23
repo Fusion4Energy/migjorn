@@ -6,8 +6,8 @@ fails if they drift.
 Handles (`Cell`, `Surface`, `Material`, `Transform`, `DataCard`) are live:
 they resolve against current model state on every access, and using a handle
 whose card was removed raises `ValueError`. Value objects (`Fill`,
-`TransformSpec`, `Affine`, `KeywordEntry`, ...) are plain copies: changing one
-changes nothing until it is assigned back.
+`TransformSpec`, `Affine`, `KeywordEntry`, `TallyBin`, ...) are plain
+copies: changing one changes nothing until it is assigned back.
 
 Two handles are equal when they are onto the same card of the same model,
 and hash accordingly.
@@ -723,6 +723,19 @@ class DataCard:
     def remove_keyword(self, name: str, keywords: list[str]) -> bool:
         """Remove keyword ``name`` and its values; ``False`` if absent."""
 
+    def tally_bins(self) -> list[TallyBin]:
+        """The bins of a tally card (``F1``, ``F2``, ``F4``, ``F6``, ``F7``,
+        ``F8``, starred or not), as MCNP 6.2 makes them: a group ``(1 2)`` is
+        one bin, a chain ``(8 9 < 7[0:1 0:0 0:0] < 3)`` one bin per cell and
+        lattice element (the first level fastest), shortcuts are written out,
+        and ``T`` is one bin, the last, wherever it is written::
+
+            [str(b) for b in card.tally_bins()]
+            # ['(8<7[0 0 0]<3)', '(9<7[0 0 0]<3)', '(8<7[1 0 0]<3)', ...]
+
+        Raises :class:`ReadError` for any other card (``F5`` detectors
+        included) and for bins MCNP rejects."""
+
     def append_comment(self, text: str) -> None:
         """Append an inline ``$`` comment before the line terminator."""
 
@@ -884,6 +897,43 @@ class KeywordEntry:
     @property
     def numbers(self) -> list[float]:
         """The values as numbers, shortcuts expanded; a ``J`` raises."""
+
+class BinRef:
+    """A cell or surface in a tally bin. ``str(ref)`` is how MCNP writes it:
+    ``8``, ``5.2``, ``7[1 0 0]``."""
+
+    @property
+    def number(self) -> int:
+        """The cell or surface number."""
+
+    @property
+    def facet(self) -> int | None:
+        """A macrobody facet: ``2`` of ``5.2``."""
+
+    @property
+    def element(self) -> tuple[int, int, int] | None:
+        """A lattice element, ``(1, 0, 0)`` of ``7[1 0 0]``; ``None`` for a
+        plain cell, or a lattice cell given without an index (all of its
+        elements)."""
+
+class TallyBin:
+    """One bin of a tally card, as MCNP makes it. ``str(bin)`` is the name
+    MCNP's output gives it: ``1``, ``(1 2)``, ``(8<7[0 0 0]<3)``, ``T``.
+    Bins compare and hash by value."""
+
+    @property
+    def is_total(self) -> bool:
+        """The ``T`` bin: the union of the others."""
+
+    @property
+    def levels(self) -> list[list[BinRef]]:
+        """The levels of the bin, from the one scored outwards; each is one
+        cell or surface, or several scored as one. Empty for ``T``."""
+
+    @property
+    def first(self) -> BinRef | None:
+        """The cell or surface scored, when the first level is a single one:
+        what MCTAL files give for the bin. ``None`` for a group or ``T``."""
 
 class CellParam:
     """One ``keyword[:particle][=]value`` entry on a cell card."""

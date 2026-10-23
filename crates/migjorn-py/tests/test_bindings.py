@@ -669,3 +669,36 @@ def test_geometry_expr_mirrors_the_rust_tree() -> None:
     assert str(expr) == "-1 (2:-470.3) #4"
     with pytest.raises(migjorn.ReadError):
         _ = migjorn.parse("t\n1 0 -1 ( imp:n=1\n\n1 so 5\n\n").cell(1).geometry_expr
+
+
+def test_tally_bins_as_mcnp_makes_them() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 imp:n=1\n\n1 so 5\n\n"
+        "f4:n T (8 9 < 7[0:1 0:0 0:0] < 3) (1 2) 1 1i 3\nf5:n 0 0 0 1\nf14:n 7[0 0 0]\n"
+    )
+    bins = model.data_card("f4").tally_bins()
+    assert [str(b) for b in bins] == [
+        "(8<7[0 0 0]<3)",
+        "(9<7[0 0 0]<3)",
+        "(8<7[1 0 0]<3)",
+        "(9<7[1 0 0]<3)",
+        "(1 2)",
+        "1",
+        "2",
+        "3",
+        "T",
+    ]
+    chain, group, total = bins[2], bins[4], bins[-1]
+    assert [[str(r) for r in level] for level in chain.levels] == [["8"], ["7[1 0 0]"], ["3"]]
+    lattice = chain.levels[1][0]
+    assert (lattice.number, lattice.element, lattice.facet) == (7, (1, 0, 0), None)
+    assert chain.first == chain.levels[0][0] and chain.first.number == 8
+    assert group.first is None and [r.number for r in group.levels[0]] == [1, 2]
+    assert total.is_total and total.levels == [] and total.first is None
+    assert repr(chain) == 'TallyBin("(8<7[1 0 0]<3)")'
+    # values compare and hash: bins can key MCTAL results
+    assert len(set(model.data_card("f4").tally_bins()) | set(bins)) == len(bins)
+    with pytest.raises(migjorn.ReadError, match="not a cell or surface tally"):
+        model.data_card("f5").tally_bins()
+    with pytest.raises(migjorn.ReadError, match="first level"):
+        model.data_card("f14").tally_bins()

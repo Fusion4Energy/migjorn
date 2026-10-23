@@ -9,8 +9,9 @@
 //! GIL, so a single-threaded interior-mutability cell is enough and avoids lock
 //! overhead. The classes are therefore `unsendable`.
 //!
-//! Value objects (`Fill`, `TransformSpec`, `Affine`, `KeywordEntry`, ...) are
-//! plain copies: changing one changes nothing until it is assigned back.
+//! Value objects (`Fill`, `TransformSpec`, `Affine`, `KeywordEntry`,
+//! `TallyBin`, ...) are plain copies: changing one changes nothing until it
+//! is assigned back.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -1346,6 +1347,10 @@ impl DataCard {
         })?;
         entries.map_err(read_err)
     }
+    fn tally_bins(&self) -> PyResult<Vec<TallyBin>> {
+        let bins = self.read(|v| v.tally_bins())?.map_err(read_err)?;
+        Ok(bins.into_iter().map(|inner| TallyBin { inner }).collect())
+    }
     fn append_comment(&self, text: &str) -> PyResult<()> {
         self.edit(|h| h.append_comment(text))
     }
@@ -1678,6 +1683,70 @@ impl KeywordEntry {
     }
 }
 
+/// A cell or surface in a tally bin.
+#[pyclass(frozen, eq, hash, module = "migjorn")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BinRef {
+    inner: migjorn_core::BinRef,
+}
+
+#[pymethods]
+impl BinRef {
+    #[getter]
+    fn number(&self) -> i64 {
+        self.inner.number
+    }
+    #[getter]
+    fn facet(&self) -> Option<u8> {
+        self.inner.facet
+    }
+    #[getter]
+    fn element(&self) -> Option<(i64, i64, i64)> {
+        self.inner.element.map(|[i, j, k]| (i, j, k))
+    }
+    fn __repr__(&self) -> String {
+        format!("BinRef({:?})", self.inner.to_string())
+    }
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+}
+
+/// One bin of a tally card, as MCNP makes it.
+#[pyclass(frozen, eq, hash, module = "migjorn")]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TallyBin {
+    inner: migjorn_core::TallyBin,
+}
+
+#[pymethods]
+impl TallyBin {
+    #[getter]
+    fn is_total(&self) -> bool {
+        self.inner == migjorn_core::TallyBin::Total
+    }
+    #[getter]
+    fn levels(&self) -> Vec<Vec<BinRef>> {
+        match &self.inner {
+            migjorn_core::TallyBin::Levels(levels) => levels
+                .iter()
+                .map(|l| l.iter().map(|&inner| BinRef { inner }).collect())
+                .collect(),
+            migjorn_core::TallyBin::Total => Vec::new(),
+        }
+    }
+    #[getter]
+    fn first(&self) -> Option<BinRef> {
+        self.inner.first().map(|inner| BinRef { inner })
+    }
+    fn __repr__(&self) -> String {
+        format!("TallyBin({:?})", self.inner.to_string())
+    }
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+}
+
 /// One `keyword[:particle][=]value` entry on a cell card.
 #[pyclass(unsendable, module = "migjorn")]
 struct CellParam {
@@ -1888,6 +1957,8 @@ fn migjorn(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TransformSpec>()?;
     m.add_class::<Affine>()?;
     m.add_class::<KeywordEntry>()?;
+    m.add_class::<BinRef>()?;
+    m.add_class::<TallyBin>()?;
     m.add_class::<CellParam>()?;
     m.add_class::<GeometryTerm>()?;
     m.add_class::<Diagnostic>()?;
