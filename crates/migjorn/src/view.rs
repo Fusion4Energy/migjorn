@@ -26,6 +26,7 @@ use crate::model::Model;
 use crate::param::{self, Fill, TransformSpec};
 use crate::scan::{byte_span, sig, split_name};
 use crate::surface;
+use crate::tally::{self, TallyBin};
 use crate::values::{self, KeywordEntry, Values};
 
 macro_rules! view {
@@ -496,6 +497,31 @@ impl<'a> DataCard<'a> {
             None => sig(card, 0).unwrap_or(card.tokens().len()),
         };
         Values::new(card, start, card.tokens().len())
+    }
+
+    /// The bins of a tally card (`F1`, `F2`, `F4`, `F6`, `F7`, `F8`, starred
+    /// or not), as MCNP makes them: groups scored as one, the `T` bin, and
+    /// repeated-structure chains expanded the way MCNP expands them (see
+    /// [`TallyBin`]). `Err` for any other card, `F5` detectors included (their
+    /// values are coordinates), and for bins MCNP would reject.
+    pub fn tally_bins(&self) -> Result<Vec<TallyBin>, ReadError> {
+        let values = self.values();
+        let tally = self
+            .head()
+            .filter(|h| h.mnemonic == "f")
+            .and_then(|h| h.number)
+            .filter(|n| matches!(n % 10, 1 | 2 | 4 | 6 | 7 | 8));
+        if tally.is_none() {
+            return Err(ReadError::new(
+                format!(
+                    "{} is not a cell or surface tally card",
+                    self.name().unwrap_or("this")
+                ),
+                values.span(),
+            ));
+        }
+        let text: Vec<&str> = values.words().collect();
+        tally::read_bins(&text.join(" "), values.span())
     }
 
     /// Split a keyword card (`FMESH`, `SDEF`, `KCODE`-style, `READ`, ...)

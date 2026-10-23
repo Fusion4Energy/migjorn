@@ -71,6 +71,7 @@ mod refs;
 mod renumber;
 mod scan;
 mod surface;
+mod tally;
 mod values;
 mod vectors;
 mod view;
@@ -86,6 +87,7 @@ pub use model::{CardLines, Model, ReadFile};
 pub use param::{Fill, FillEntry, TransformSpec};
 pub use renumber::Unfollowed;
 pub use scan::parse_float;
+pub use tally::{BinRef, TallyBin};
 pub use values::{KeywordEntry, Values};
 pub use view::{Cell, DataCard, Material, Surface, Transform};
 
