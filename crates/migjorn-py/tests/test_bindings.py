@@ -689,7 +689,11 @@ def test_tally_bins_as_mcnp_makes_them() -> None:
         "T",
     ]
     chain, group, total = bins[2], bins[4], bins[-1]
-    assert [[str(r) for r in level] for level in chain.levels] == [["8"], ["7[1 0 0]"], ["3"]]
+    assert [[str(r) for r in level] for level in chain.levels] == [
+        ["8"],
+        ["7[1 0 0]"],
+        ["3"],
+    ]
     lattice = chain.levels[1][0]
     assert (lattice.number, lattice.element, lattice.facet) == (7, (1, 0, 0), None)
     assert chain.first == chain.levels[0][0] and chain.first.number == 8
