@@ -35,6 +35,8 @@ CLASSES = [
     "Diagnostic",
     "Problem",
     "Expr",
+    "UniverseGraph",
+    "Placement",
 ]
 
 

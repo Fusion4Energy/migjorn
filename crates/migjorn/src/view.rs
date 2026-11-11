@@ -66,13 +66,25 @@ macro_rules! view {
             /// The 1-based line, in [`Model::to_source`] as it reads now, of
             /// the card's first token (comment lines above it not counted).
             ///
-            /// Counts the lines of every card before this one, so it costs a
-            /// pass over the text up to here; to place many cards, build a
-            /// [`Model::card_lines`] table once instead.
+            /// The first read after an edit places every card in one pass over
+            /// the text; later reads are O(1) until the next edit.
             pub fn line(&self) -> usize {
                 self.model
                     .line_of(self.slot)
                     .expect("view refers to a removed card")
+            }
+
+            /// The inline `$` comments, in order, each the text after the `$`
+            /// with surrounding whitespace (and any `\r`) trimmed.
+            pub fn comments(&self) -> Vec<&'a str> {
+                self.require().inline_comments().collect()
+            }
+
+            /// The `c` comment lines directly above the card (no blank line
+            /// between), each the text after the `c`, trimmed. A comment
+            /// block followed by a blank line is not any card's header.
+            pub fn header(&self) -> Vec<&'a str> {
+                self.require().header_comments().collect()
             }
 
             /// Every problem with this card as it reads now: what

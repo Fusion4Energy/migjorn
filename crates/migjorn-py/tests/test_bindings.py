@@ -706,3 +706,44 @@ def test_tally_bins_as_mcnp_makes_them() -> None:
         model.data_card("f5").tally_bins()
     with pytest.raises(migjorn.ReadError, match="first level"):
         model.data_card("f14").tally_bins()
+
+
+def test_lines_follow_edits() -> None:
+    model = migjorn.parse("t\n1 0 -1\n2 0 1\n\n1 so 5\n\n")
+    assert model.cell(2).line == 3
+    model.cell(1).text = "1 0 -1\n     imp:n=1\n"
+    assert model.cell(2).line == 4
+    assert model.surface(1).line == 6
+
+
+def test_comments_and_header_drop_markers_and_line_ends() -> None:
+    src = (
+        "t\r\nC HNB3 closure plate\r\n1 0 -1 $ NB CELL - PBS53 - HNB\r\n"
+        "     imp:n=1 $ #260062\r\n2 0 1\r\n\r\n1 so 5\r\n\r\nfc4 $ label\r\n"
+    )
+    model = migjorn.parse(src)
+    cell = model.cell(1)
+    assert cell.header == ["HNB3 closure plate"]
+    assert cell.comments == ["NB CELL - PBS53 - HNB", "#260062"]
+    assert model.cell(2).header == [] and model.cell(2).comments == []
+    assert model.data_card("fc4").comments == []
+
+
+def test_universe_graph() -> None:
+    model = migjorn.parse(
+        "t\n1 0 -1 fill=1 (5)\n2 0 1\n10 0 -1 u=1\n20 0 -1 u=7\n21 0 -1 u=7 fill=x\n"
+        "\n1 so 5\n\ntr5 0 0 1\n"
+    )
+    graph = model.universe_graph()
+    assert graph.universes() == [0, 1, 7]
+    assert graph.cells(0) == [1, 2] and graph.cells(7) == [20]
+    (p,) = graph.placements(1)
+    assert (p.cell, p.parent, p.lattice, p.trcl) == (1, 0, False, None)
+    assert p.transform == migjorn.TransformSpec(5)
+    assert graph.reachable() == [0, 1] and graph.unreachable() == [7]
+    assert [cell for cell, _ in graph.unread] == [21]
+    assert graph.data_cards == []
+
+    with pytest.warns(UserWarning, match="u may set U, FILL"):
+        graph = migjorn.parse("t\n1 0 -1\n\n1 so 5\n\nu 0\n").universe_graph()
+    assert graph.data_cards == ["u"]

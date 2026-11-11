@@ -3,6 +3,7 @@
 use compact_str::CompactString;
 use rayon::prelude::*;
 use std::io;
+use std::sync::OnceLock;
 
 use crate::card::Card;
 use crate::kind::{CardKind, Eol};
@@ -36,6 +37,11 @@ pub struct Cst {
     /// hundreds of thousands of cache misses on a large model.
     kinds: Vec<CardKind>,
     eol: Eol,
+    /// The line each card starts on, by slot: built on first use by
+    /// [`Cst::start_line`], dropped by every method that can change a card's
+    /// text or the order. Whatever it holds therefore always matches the
+    /// current text, and an edit costs nothing more than dropping it.
+    lines: OnceLock<Vec<u32>>,
 }
 
 impl Cst {
@@ -78,6 +84,7 @@ impl Cst {
             order,
             kinds,
             eol,
+            lines: OnceLock::new(),
         }
     }
 
@@ -112,6 +119,7 @@ impl Cst {
 
     #[inline]
     pub fn card_mut(&mut self, slot: u32) -> Option<&mut Card> {
+        self.lines.take();
         self.arena.get_mut(slot as usize)?.as_mut()
     }
 
@@ -148,6 +156,27 @@ impl Cst {
     /// slot -> position side table that every insert would have to scatter-write.
     pub fn position_of(&self, slot: u32) -> Option<usize> {
         self.order.iter().position(|&s| s == slot)
+    }
+
+    /// The 1-based line, in [`Cst::to_source`] as it reads now, of the
+    /// card's first byte (a header comment line it absorbed counts as its
+    /// first line). `None` if the slot was removed.
+    ///
+    /// The first call after an edit counts the newlines of every card (one
+    /// `memchr` pass over the text); later calls are a lookup until the next
+    /// edit.
+    pub fn start_line(&self, slot: u32) -> Option<usize> {
+        self.card(slot)?;
+        let lines = self.lines.get_or_init(|| {
+            let mut lines = vec![0u32; self.arena.len()];
+            let mut line = 1u32;
+            for &s in &self.order {
+                lines[s as usize] = line;
+                line = line.saturating_add(self.card(s).map_or(0, |c| newlines(c.text())));
+            }
+            lines
+        });
+        Some(lines[slot as usize] as usize)
     }
 
     /// Total emitted size in bytes.
@@ -249,6 +278,7 @@ impl Cst {
         card.slot = slot;
         let kind = card.kind();
         let at = i.min(self.order.len());
+        self.lines.take();
         self.arena.push(Some(card));
         self.order.insert(at, slot);
         self.kinds.insert(at, kind);
@@ -270,6 +300,7 @@ impl Cst {
     /// batch in shifts the tail exactly once, for O(n + m) total.
     pub fn insert_many_at(&mut self, i: usize, cards: impl IntoIterator<Item = Card>) -> Vec<u32> {
         let at = i.min(self.order.len());
+        self.lines.take();
         let mut slots = Vec::new();
         let mut kinds = Vec::new();
         for mut card in cards {
@@ -290,6 +321,7 @@ impl Cst {
         if i >= self.order.len() {
             return None;
         }
+        self.lines.take();
         let slot = self.order.remove(i);
         self.kinds.remove(i);
         self.arena[slot as usize] = None;
@@ -310,6 +342,7 @@ impl Cst {
     /// dropping m cards that way is O(n·m) on a large model. This is O(n)
     /// total, the same cost as one such removal.
     pub fn retain(&mut self, mut keep: impl FnMut(&Card) -> bool) {
+        self.lines.take();
         let order = std::mem::take(&mut self.order);
         let kinds = std::mem::take(&mut self.kinds);
         self.order = Vec::with_capacity(order.len());
@@ -342,6 +375,7 @@ impl Cst {
         if edits.is_empty() {
             return;
         }
+        self.lines.take();
         // Scatter into a slot-indexed table so the parallel pass over the arena
         // can find each card's edits by position with no shared lookup.
         let mut by_slot: Vec<Option<Vec<(usize, CompactString)>>> = std::iter::repeat_with(|| None)
@@ -379,6 +413,11 @@ impl Cst {
             .map_or(0, |i| i + 1);
         start..self.kinds.len()
     }
+}
+
+/// Number of `\n` in `text`, saturating: a card is never 4 G lines long.
+fn newlines(text: &str) -> u32 {
+    u32::try_from(memchr::memchr_iter(b'\n', text.as_bytes()).count()).unwrap_or(u32::MAX)
 }
 
 impl std::fmt::Debug for Cst {

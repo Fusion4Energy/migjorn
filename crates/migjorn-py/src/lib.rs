@@ -603,6 +603,24 @@ impl Model {
     fn universe_ids(&self) -> Vec<i64> {
         self.inner.borrow().universe_ids()
     }
+    fn universe_graph(&self, py: Python<'_>) -> PyResult<UniverseGraph> {
+        let inner = self.inner.borrow().universe_graph();
+        if !inner.data_cards().is_empty() {
+            let message = format!(
+                "the universe graph reads cell cards only; {} may set U, FILL, TRCL or LAT \
+                 too, so it may be incomplete",
+                inner.data_cards().join(", ")
+            );
+            let message = std::ffi::CString::new(message).expect("no NUL in card names");
+            PyErr::warn(
+                py,
+                &py.get_type::<pyo3::exceptions::PyUserWarning>(),
+                &message,
+                1,
+            )?;
+        }
+        Ok(UniverseGraph { inner })
+    }
     fn extract_universe(&self, u: i64) -> Model {
         Model::wrap(self.inner.borrow().extract_universe(u))
     }
@@ -839,6 +857,14 @@ impl Cell {
         self.read(|v| v.line())
     }
     #[getter]
+    fn comments(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.comments().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
+    fn header(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.header().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
     fn text(&self) -> PyResult<String> {
         self.source_text()
     }
@@ -989,6 +1015,14 @@ impl Surface {
     #[getter]
     fn line(&self) -> PyResult<usize> {
         self.read(|v| v.line())
+    }
+    #[getter]
+    fn comments(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.comments().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
+    fn header(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.header().into_iter().map(str::to_owned).collect())
     }
     #[getter]
     fn text(&self) -> PyResult<String> {
@@ -1143,6 +1177,14 @@ impl Material {
         self.read(|v| v.line())
     }
     #[getter]
+    fn comments(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.comments().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
+    fn header(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.header().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
     fn text(&self) -> PyResult<String> {
         self.source_text()
     }
@@ -1236,6 +1278,14 @@ impl Transform {
     #[getter]
     fn line(&self) -> PyResult<usize> {
         self.read(|v| v.line())
+    }
+    #[getter]
+    fn comments(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.comments().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
+    fn header(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.header().into_iter().map(str::to_owned).collect())
     }
     #[getter]
     fn text(&self) -> PyResult<String> {
@@ -1361,6 +1411,14 @@ impl DataCard {
     #[getter]
     fn line(&self) -> PyResult<usize> {
         self.read(|v| v.line())
+    }
+    #[getter]
+    fn comments(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.comments().into_iter().map(str::to_owned).collect())
+    }
+    #[getter]
+    fn header(&self) -> PyResult<Vec<String>> {
+        self.read(|v| v.header().into_iter().map(str::to_owned).collect())
     }
     #[getter]
     fn text(&self) -> PyResult<String> {
@@ -1683,6 +1741,88 @@ impl KeywordEntry {
     }
 }
 
+/// The universe structure of a model; see `Model.universe_graph`.
+#[pyclass(frozen, module = "migjorn")]
+struct UniverseGraph {
+    inner: migjorn_core::UniverseGraph,
+}
+
+#[pymethods]
+impl UniverseGraph {
+    fn universes(&self) -> Vec<i64> {
+        self.inner.universes()
+    }
+    fn cells(&self, u: i64) -> Vec<i64> {
+        self.inner.cells(u).to_vec()
+    }
+    fn placements(&self, u: i64) -> Vec<Placement> {
+        self.inner
+            .placements(u)
+            .iter()
+            .map(|p| Placement { inner: p.clone() })
+            .collect()
+    }
+    fn reachable(&self) -> Vec<i64> {
+        self.inner.reachable()
+    }
+    fn unreachable(&self) -> Vec<i64> {
+        self.inner.unreachable()
+    }
+    #[getter]
+    fn unread(&self) -> Vec<(i64, String)> {
+        self.inner
+            .unread()
+            .iter()
+            .map(|(id, e)| (*id, e.message.clone()))
+            .collect()
+    }
+    #[getter]
+    fn data_cards(&self) -> Vec<String> {
+        self.inner.data_cards().to_vec()
+    }
+    fn __repr__(&self) -> String {
+        format!("UniverseGraph(universes={:?})", self.inner.universes())
+    }
+}
+
+/// One cell filling a universe.
+#[pyclass(frozen, module = "migjorn")]
+struct Placement {
+    inner: migjorn_core::Placement,
+}
+
+#[pymethods]
+impl Placement {
+    #[getter]
+    fn cell(&self) -> i64 {
+        self.inner.cell
+    }
+    #[getter]
+    fn parent(&self) -> i64 {
+        self.inner.parent
+    }
+    #[getter]
+    fn lattice(&self) -> bool {
+        self.inner.lattice
+    }
+    #[getter]
+    fn transform(&self) -> Option<TransformSpec> {
+        spec(&self.inner.transform)
+    }
+    #[getter]
+    fn trcl(&self) -> Option<TransformSpec> {
+        spec(&self.inner.trcl)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "Placement(cell={}, parent={}, lattice={})",
+            self.inner.cell,
+            self.inner.parent,
+            py_bool(self.inner.lattice)
+        )
+    }
+}
+
 /// A cell or surface in a tally bin.
 #[pyclass(frozen, eq, hash, module = "migjorn")]
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1964,6 +2104,8 @@ fn migjorn(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Diagnostic>()?;
     m.add_class::<Problem>()?;
     m.add_class::<Expr>()?;
+    m.add_class::<UniverseGraph>()?;
+    m.add_class::<Placement>()?;
     m.add("MergeError", m.py().get_type::<MergeError>())?;
     m.add("ReadError", m.py().get_type::<ReadError>())?;
     Ok(())

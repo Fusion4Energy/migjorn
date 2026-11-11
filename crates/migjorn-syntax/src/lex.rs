@@ -118,7 +118,7 @@ fn free_text_mnemonic_len(line: &[u8]) -> Option<usize> {
 
 /// Whether `word` is an `FCn` / `SCn` tally/source comment mnemonic: `FC` or
 /// `SC` (any case) followed by one or more digits.
-fn is_free_text_mnemonic(word: &[u8]) -> bool {
+pub(crate) fn is_free_text_mnemonic(word: &[u8]) -> bool {
     match word.get(0..2) {
         Some(prefix)
             if prefix.eq_ignore_ascii_case(b"fc") || prefix.eq_ignore_ascii_case(b"sc") =>

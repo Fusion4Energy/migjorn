@@ -39,6 +39,8 @@ order. In API terms:
 | Renumber | `renumber(IdKind, \|id\| new_id) -> Vec<Unfollowed>` (a closure) | `renumber(kind, dict)`, `offset(kind, delta)` → `list[str]` |
 | Card's own id | `XMut::set_id` (references do not move) | `handle.set_id(n)`; `handle.id = n` raises, naming `renumber` and `set_id` |
 | Compose | `validate -> Vec<Problem>`, `universe_ids`, `extract_universe(u)` (`0` = level 0), `extract_cells`, `clear_data_cards` (in place), `merge` | same; `validate()` → `list[Problem]` (`kind`, `id`, `cell`/`surface`/`card`, `message`) |
+| Universe structure | `universe_graph() -> UniverseGraph` (`universes`, `cells(u)`, `placements(u)` → `Placement { cell, parent, lattice, transform, trcl }`, `reachable`, `unreachable`, `unread`, `data_cards`) | same; warns when data cards may set `U`/`FILL`/`TRCL`/`LAT` |
+| Comments, lines | views' `comments()` (inline `$`), `header()` (`c` lines folded above the card), `line()` (O(1) after the first read following an edit) | `comments`, `header`, `line` properties |
 | Geometry tree | `Cell::geometry_expr() -> Expr` | `Cell.geometry_expr` → `Expr` (`kind`, `operands`, `surface`, `facet`, `cell`) |
 | Data-card heads | `DataCard::{name, mnemonic, number, particle, starred}` | same properties |
 | Value lists | `DataCard::values() -> Values` (`words`, `text`, `numbers()`, `expand()`) | `DataCard.words`, `DataCard.values` |

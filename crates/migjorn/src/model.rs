@@ -263,36 +263,12 @@ impl Model {
     /// token of the card at `slot` (comment lines above it not counted).
     /// `None` if the slot was removed.
     ///
-    /// A pass over the text up to the card; see [`Model::card_lines`] to
-    /// place many cards.
+    /// The first call after an edit places every card in one pass over the
+    /// text (see [`Cst::start_line`]); later calls are O(1) until the next
+    /// edit, so reading the line of every card costs one pass in all.
     pub fn line_of(&self, slot: u32) -> Option<usize> {
-        let mut line = 1usize;
-        for &s in self.cst.order() {
-            let card = self.cst.card(s)?;
-            if s == slot {
-                return Some(line + first_token_line(card));
-            }
-            line += newlines(card.text());
-        }
-        None
-    }
-
-    /// The line of every card, in one pass: what [`Model::line_of`] returns,
-    /// for all slots at once. A snapshot: an edit that adds or removes a line
-    /// moves the cards after it, so build a new table after editing.
-    pub fn card_lines(&self) -> CardLines {
-        let order = self.cst.order();
-        let len = order.iter().max().map_or(0, |&s| s as usize + 1);
-        let mut lines = vec![0u32; len];
-        let mut line = 1usize;
-        for &s in order {
-            if let Some(card) = self.cst.card(s) {
-                lines[s as usize] =
-                    u32::try_from(line + first_token_line(card)).unwrap_or(u32::MAX);
-                line += newlines(card.text());
-            }
-        }
-        CardLines { lines }
+        let card = self.cst.card(slot)?;
+        Some(self.cst.start_line(slot)? + first_token_line(card))
     }
 
     // --- cell parameters outside cell cards -----------------------------------
@@ -306,14 +282,28 @@ impl Model {
     /// In a model with any of these, `Cell::importance`, `universe`,
     /// `fill`, `trcl` and `lattice` may not be what MCNP uses.
     pub fn cell_parameter_cards(&self) -> impl Iterator<Item = DataCard<'_>> + '_ {
+        self.param_cards(is_cell_param)
+    }
+
+    /// The [`Model::cell_parameter_cards`] that may set `U`, `FILL`, `TRCL`
+    /// or `LAT`: what the universe structure depends on (`IMP` does not).
+    pub(crate) fn structure_cards(&self) -> impl Iterator<Item = DataCard<'_>> + '_ {
+        self.param_cards(|m| matches!(m, "u" | "fill" | "trcl" | "lat"))
+    }
+
+    /// Data cards for the cell parameters `param` accepts (a lowercase
+    /// mnemonic), on their own card or as a vertical-format column, and
+    /// `READ` cards.
+    fn param_cards(
+        &self,
+        param: impl Fn(&str) -> bool + Copy + 'static,
+    ) -> impl Iterator<Item = DataCard<'_>> + '_ {
         self.cst
             .cards()
             .filter(|c| c.kind() == CardKind::Data)
-            .filter(|&c| match data::head(c) {
-                Some(h) => {
-                    h.number.is_none() && (is_cell_param(&h.mnemonic) || h.mnemonic == "read")
-                }
-                None => vertical_names_cell_param(c),
+            .filter(move |&c| match data::head(c) {
+                Some(h) => h.number.is_none() && (param(&h.mnemonic) || h.mnemonic == "read"),
+                None => vertical_column(c, param),
             })
             .map(move |c| DataCard::new(self, c.slot()))
     }
@@ -540,34 +530,10 @@ fn read_file_path(card: &Card) -> String {
     String::new()
 }
 
-/// The line of every card, by slot; see [`Model::card_lines`].
-#[derive(Debug, Clone)]
-pub struct CardLines {
-    /// Indexed by slot; 0 for a slot that is not in the model.
-    lines: Vec<u32>,
-}
-
-impl CardLines {
-    /// The 1-based line of the card at `slot`, or `None` if the slot was not
-    /// in the model when the table was built.
-    pub fn line(&self, slot: u32) -> Option<usize> {
-        match self.lines.get(slot as usize) {
-            Some(&0) | None => None,
-            Some(&line) => Some(line as usize),
-        }
-    }
-}
-
 /// A cell parameter that can also be given on a data card, and that the
 /// `Cell` getters read from the cell card only.
 pub(crate) fn is_cell_param(mnemonic: &str) -> bool {
     matches!(mnemonic, "imp" | "u" | "fill" | "trcl" | "lat")
-}
-
-/// A vertical-format data card (`#  imp:n  u …`, then one row per cell) with
-/// a cell parameter among its column names.
-fn vertical_names_cell_param(card: &Card) -> bool {
-    vertical_column(card, is_cell_param)
 }
 
 /// Whether `card` is a vertical-format data card with a column whose name

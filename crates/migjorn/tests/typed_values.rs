@@ -474,20 +474,53 @@ fn geometry_expression_tree() {
 }
 
 #[test]
-fn card_lines_count_from_the_first_token() {
+fn lines_count_from_the_first_token() {
     let src = "title\nc a comment\n1 0 -1\n     imp:n=1\nc above 2\n2 0 1 imp:n=0\n\n1 SO 5\n\n";
     let m = Model::parse(src);
-    let lines = m.card_lines();
     for (id, want) in [(1, 3), (2, 6)] {
         let c = m.cell(id).unwrap();
         assert_eq!(c.line(), want, "cell {id}");
-        assert_eq!(lines.line(c.slot()), Some(want));
         assert_eq!(
             src.lines().nth(want - 1).unwrap().split(' ').next(),
             Some(&*id.to_string())
         );
     }
     assert_eq!(m.surface(1).unwrap().line(), 8);
+}
+
+#[test]
+fn lines_follow_edits() {
+    let mut m = model("1 0 -1\n2 0 1\n3 0 -2", "1 SO 5\n2 SO 6", "");
+    // Read first, so a stale table would be visible below.
+    assert_eq!(m.cell(3).unwrap().line(), 4);
+    assert_eq!(m.surface(2).unwrap().line(), 7);
+
+    // A cell's text grows by a line: everything after it moves down.
+    m.cell_mut(1)
+        .unwrap()
+        .set_text("1 0 -1\n     imp:n=1\n")
+        .unwrap();
+    assert_eq!(m.cell(2).unwrap().line(), 4);
+    assert_eq!(m.cell(3).unwrap().line(), 5);
+
+    // Inserted and removed cards.
+    m.add_cell("4 0 -2 imp:n=1").unwrap();
+    assert_eq!(m.cell(4).unwrap().line(), 6);
+    assert_eq!(m.surface(1).unwrap().line(), 8);
+    assert!(m.cell_mut(2).unwrap().remove());
+    assert_eq!(m.cell(3).unwrap().line(), 4);
+    assert_eq!(m.surface(2).unwrap().line(), 8);
+
+    // A renumber that lengthens ids changes no line.
+    m.renumber(IdKind::Cell, |i| i + 1000);
+    assert_eq!(m.cell(1003).unwrap().line(), 4);
+
+    // Every line agrees with the text.
+    let src = m.to_source();
+    for c in m.cells() {
+        let line = src.lines().nth(c.line() - 1).unwrap();
+        assert!(line.starts_with(&c.id().unwrap().to_string()), "{line}");
+    }
 }
 
 #[test]

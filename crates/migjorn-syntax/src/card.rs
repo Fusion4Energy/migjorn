@@ -1,7 +1,7 @@
 //! The card: the atomic unit of the whole design.
 
 use crate::kind::{CardKind, SyntaxKind};
-use crate::lex::lex;
+use crate::lex::{is_free_text_mnemonic, lex};
 use crate::token::Token;
 use std::ops::Range;
 
@@ -160,6 +160,54 @@ impl Card {
     pub fn len_bytes(&self) -> usize {
         self.text.len()
     }
+
+    /// The `c` comment lines directly above this card, with no blank line
+    /// between, which segmentation folds into the card. Each is the text
+    /// after the `c`, trimmed (`"C HNB3 closure plate"` gives
+    /// `"HNB3 closure plate"`). Empty for a card with no such lines; a
+    /// comment block followed by a blank line belongs to no card.
+    pub fn header_comments(&self) -> impl Iterator<Item = &str> + '_ {
+        self.tokens
+            .iter()
+            .take_while(|t| t.kind == SyntaxKind::Comment && !self.is_inline(t))
+            .map(|t| {
+                // A `c` line: up to four spaces, then `c`/`C`, then text.
+                let body = self.text[t.range()].trim_start();
+                body[1..].trim()
+            })
+    }
+
+    /// The inline `$` comments, in order: the text after each `$`, trimmed
+    /// (so no line terminator or stray `\r`). The label of an `FCn` / `SCn`
+    /// card is free text, not a comment, even when it contains a `$`.
+    pub fn inline_comments(&self) -> impl Iterator<Item = &str> + '_ {
+        let label = self.free_text_label();
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter(move |&(i, t)| {
+                t.kind == SyntaxKind::Comment && self.is_inline(t) && Some(i) != label
+            })
+            .map(|(_, t)| self.text[t.range()][1..].trim())
+    }
+
+    /// Whether a comment token is a `$` comment rather than a `c` line.
+    fn is_inline(&self, t: &Token) -> bool {
+        self.text.as_bytes()[t.start as usize] == b'$'
+    }
+
+    /// Index of the free-text label token of an `FCn` / `SCn` card.
+    fn free_text_label(&self) -> Option<usize> {
+        if self.kind != CardKind::Data {
+            return None;
+        }
+        let first = self.skip_trivia(0);
+        let word = self.tokens.get(first)?;
+        let label = self.tokens.get(first + 1)?;
+        (is_free_text_mnemonic(self.text[word.range()].as_bytes())
+            && label.kind == SyntaxKind::Comment)
+            .then_some(first + 1)
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +249,34 @@ mod tests {
         assert_eq!(batch.text(), "2 0 (101 : (102 103)) -104 imp:n=1\n");
         assert_eq!(batch.tokens(), one_by_one.tokens());
         assert_eq!(batch.token_text(10), "-104");
+    }
+
+    #[test]
+    fn comments_are_split_into_header_and_inline() {
+        let c = cell(
+            "C HNB3 closure plate\r\n  c   GEOUNED  \r\n1 0 -1 $ /ttl/SHIELDING1\r\nc inside\r\n     imp:n=1 $ #260062\r\n",
+        );
+        assert_eq!(
+            c.header_comments().collect::<Vec<_>>(),
+            ["HNB3 closure plate", "GEOUNED"]
+        );
+        assert_eq!(
+            c.inline_comments().collect::<Vec<_>>(),
+            ["/ttl/SHIELDING1", "#260062"]
+        );
+        let bare = cell("c\n1 0 -1 $\n");
+        assert_eq!(bare.header_comments().collect::<Vec<_>>(), [""]);
+        assert_eq!(bare.inline_comments().collect::<Vec<_>>(), [""]);
+        assert_eq!(cell("1 0 -1\n").header_comments().count(), 0);
+    }
+
+    #[test]
+    fn a_tally_comment_label_is_not_a_comment() {
+        let fc = Card::new(CardKind::Data, "c flux\nfc4 $ label\n".to_owned());
+        assert_eq!(fc.header_comments().collect::<Vec<_>>(), ["flux"]);
+        assert_eq!(fc.inline_comments().count(), 0);
+        let f = Card::new(CardKind::Data, "f4:n 1 $ note\n".to_owned());
+        assert_eq!(f.inline_comments().collect::<Vec<_>>(), ["note"]);
     }
 
     #[test]

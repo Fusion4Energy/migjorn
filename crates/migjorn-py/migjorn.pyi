@@ -247,6 +247,16 @@ class Model:
         """The distinct universe ids declared by cells (``U=``) or by a ``U``
         data card, ascending."""
 
+    def universe_graph(self) -> UniverseGraph:
+        """The universe structure: each universe's cells, the cells that fill
+        it and with which transforms, and which universes the top level
+        reaches. Reads the cell cards (a ``LIKE n BUT`` cell inherits ``U``,
+        ``FILL``, ``TRCL`` and ``LAT`` from its base); warns, with
+        ``UserWarning``, if data cards may set those too. Does not count
+        instances or compose global transforms: a lattice's count depends on
+        geometry, and each nesting path has its own transform (compose them
+        with :meth:`Affine.then`)."""
+
     def extract_universe(self, u: int) -> Model:
         """A standalone model of universe ``u``'s cells and the surfaces,
         materials and transforms they use; ``0`` is level 0 (no ``U=``). Does
@@ -438,7 +448,21 @@ class Cell:
 
     @property
     def line(self) -> int:
-        """The 1-based line of the card's first token in :meth:`Model.to_source`."""
+        """The 1-based line of the card's first token in :meth:`Model.to_source`.
+        The first read after an edit places every card in one pass over the
+        text; later reads are O(1) until the next edit.
+        """
+
+    @property
+    def comments(self) -> list[str]:
+        """The inline ``$`` comments, in order: the text after each ``$``,
+        trimmed (no line terminator or carriage return)."""
+
+    @property
+    def header(self) -> list[str]:
+        """The ``c`` comment lines directly above the card (no blank line
+        between), each the text after the ``c``, trimmed. A comment block
+        followed by a blank line is not any card's header."""
 
     @property
     def text(self) -> str:
@@ -512,7 +536,21 @@ class Surface:
 
     @property
     def line(self) -> int:
-        """The 1-based line of the card's first token."""
+        """The 1-based line of the card's first token.
+        The first read after an edit places every card in one pass over the
+        text; later reads are O(1) until the next edit.
+        """
+
+    @property
+    def comments(self) -> list[str]:
+        """The inline ``$`` comments, in order: the text after each ``$``,
+        trimmed (no line terminator or carriage return)."""
+
+    @property
+    def header(self) -> list[str]:
+        """The ``c`` comment lines directly above the card (no blank line
+        between), each the text after the ``c``, trimmed. A comment block
+        followed by a blank line is not any card's header."""
 
     @property
     def text(self) -> str:
@@ -591,7 +629,21 @@ class Material:
 
     @property
     def line(self) -> int:
-        """The 1-based line of the card's first token."""
+        """The 1-based line of the card's first token.
+        The first read after an edit places every card in one pass over the
+        text; later reads are O(1) until the next edit.
+        """
+
+    @property
+    def comments(self) -> list[str]:
+        """The inline ``$`` comments, in order: the text after each ``$``,
+        trimmed (no line terminator or carriage return)."""
+
+    @property
+    def header(self) -> list[str]:
+        """The ``c`` comment lines directly above the card (no blank line
+        between), each the text after the ``c``, trimmed. A comment block
+        followed by a blank line is not any card's header."""
 
     @property
     def text(self) -> str:
@@ -644,7 +696,21 @@ class Transform:
 
     @property
     def line(self) -> int:
-        """The 1-based line of the card's first token."""
+        """The 1-based line of the card's first token.
+        The first read after an edit places every card in one pass over the
+        text; later reads are O(1) until the next edit.
+        """
+
+    @property
+    def comments(self) -> list[str]:
+        """The inline ``$`` comments, in order: the text after each ``$``,
+        trimmed (no line terminator or carriage return)."""
+
+    @property
+    def header(self) -> list[str]:
+        """The ``c`` comment lines directly above the card (no blank line
+        between), each the text after the ``c``, trimmed. A comment block
+        followed by a blank line is not any card's header."""
 
     @property
     def text(self) -> str:
@@ -745,7 +811,21 @@ class DataCard:
 
     @property
     def line(self) -> int:
-        """The 1-based line of the card's first token."""
+        """The 1-based line of the card's first token.
+        The first read after an edit places every card in one pass over the
+        text; later reads are O(1) until the next edit.
+        """
+
+    @property
+    def comments(self) -> list[str]:
+        """The inline ``$`` comments, in order: the text after each ``$``,
+        trimmed (no line terminator or carriage return)."""
+
+    @property
+    def header(self) -> list[str]:
+        """The ``c`` comment lines directly above the card (no blank line
+        between), each the text after the ``c``, trimmed. A comment block
+        followed by a blank line is not any card's header."""
 
     @property
     def text(self) -> str:
@@ -1044,6 +1124,67 @@ class Expr:
     @property
     def cell(self) -> int | None:
         """The cell of a ``#n`` complement."""
+
+class UniverseGraph:
+    """The universe structure of a model; see :meth:`Model.universe_graph`."""
+
+    def universes(self) -> list[int]:
+        """Every universe that has cells or is filled, ascending; ``0``, the
+        top level, included."""
+
+    def cells(self, u: int) -> list[int]:
+        """The ids of the cells in universe ``u`` (``0``: the top level), in
+        file order."""
+
+    def placements(self, u: int) -> list[Placement]:
+        """The cells that fill universe ``u``, in file order. A lattice array
+        naming ``u`` with several transforms gives one per transform."""
+
+    def reachable(self) -> list[int]:
+        """The universes reachable from the top level through fills,
+        ascending, ``0`` included."""
+
+    def unreachable(self) -> list[int]:
+        """The universes that have cells but that the top level never
+        reaches, ascending."""
+
+    @property
+    def unread(self) -> list[tuple[int, str]]:
+        """``(cell id, message)`` for cells left out: an unreadable ``U``,
+        ``FILL``, ``TRCL`` or ``LAT``, or a missing, unreadable or circular
+        ``LIKE`` base."""
+
+    @property
+    def data_cards(self) -> list[str]:
+        """Names of data cards that may set ``U``, ``FILL``, ``TRCL`` or
+        ``LAT``, which the graph does not read (``"#"`` for a vertical-format
+        block). Not empty: the graph may be incomplete."""
+
+class Placement:
+    """One cell filling a universe."""
+
+    @property
+    def cell(self) -> int:
+        """The cell whose ``FILL`` names the universe."""
+
+    @property
+    def parent(self) -> int:
+        """The universe that cell belongs to; ``0`` for the top level."""
+
+    @property
+    def lattice(self) -> bool:
+        """Whether that cell is a lattice: its fill repeats a number of times
+        that depends on geometry."""
+
+    @property
+    def transform(self) -> TransformSpec | None:
+        """The fill's own transform (``FILL=u (…)``, or the array elements'
+        transform)."""
+
+    @property
+    def trcl(self) -> TransformSpec | None:
+        """The filling cell's ``TRCL``. In the parent's frame the universe
+        is placed by ``transform``, then ``trcl``."""
 
 class MergeError(ValueError):
     """Raised by :meth:`Model.merge` on a shared cell/surface/material/transform
